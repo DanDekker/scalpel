@@ -1,0 +1,21 @@
+*.o
+scalpel
+.DS_Store
+shaders/.build/
+tests/.tmp_demo.bin
+*.scalpel.marks
+
+# build artifacts & debug bundles
+*.d
+*.dSYM/
+tests/test_core_bin
+tests/test_scalpel_bin
+
+# agent/session state
+.lumo/
+.orka/
+
+# local bundles, secrets, and stray artifacts
+Scalpel.app/
+nvidia_keys.env.txt
+*.pdb

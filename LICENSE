@@ -1,0 +1,6 @@
+Proprietary — All Rights Reserved.
+
+Copyright (c) 2026. This software and its source code are proprietary
+and confidential. No part may be copied, distributed, or used outside
+the owner's projects without written permission. Third-party runtime
+shim: SDL3 (zlib license, https://www.libsdl.org), linked dynamically.
