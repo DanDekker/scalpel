@@ -1,0 +1,25 @@
+// scalpel.rc - Windows version metadata. Compile with windres
+// (MinGW) or rc.exe (MSVC) and link the .res/.obj into the exe:
+//   windres tools/scalpel.rc -O coff -o scalpel.res
+//   then add scalpel.res to the link line. Icon: drop app.ico
+// next to this file and uncomment the IDI_ICON1 line.
+// IDI_ICON1 ICON "app.ico"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Scalpel"
+      VALUE "ProductName", "Scalpel"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "LegalCopyright", "Proprietary - All Rights Reserved"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

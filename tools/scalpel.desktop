@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Scalpel
+Comment=Advanced reverse engineering GUI (ELF/PE/Mach-O, hex + disassembly)
+Exec=scalpel
+Terminal=false
+Categories=Utility;Development;
+# Icon=scalpel
