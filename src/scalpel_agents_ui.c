@@ -296,6 +296,7 @@ static void draw_findings_and_feed(App *app, Rect body) {
             bool hov = amouse(ui, rr), vhov = amouse(ui, vb), rhov = amouse(ui, rb);
             Color fc = f->status == FINDING_VERIFIED ? th->ok
                      : f->status == FINDING_REJECTED ? th->text_disabled
+                     : !strcmp(f->category, "chain") ? th->danger
                      : !strcmp(f->category, "crypto") ? th->accent
                      : !strcmp(f->category, "lock") ? th->warn
                      : !strcmp(f->category, "dynamic") ? th->ok
@@ -653,16 +654,18 @@ void scalpel_draw_agents(App *app, Rect area) {
 
     atext(g, rect_make(area.x + 14, area.y + 8, 360, 20), "Autonomous Swarm & Chronicle", th->text_primary, 0, 2);
     if (app->mcp_srv) {
-        snprintf(hdr, sizeof hdr, "MCP LIVE http://127.0.0.1:%d/mcp  |  Runtime: %s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d  |  Chronicle:%s (%d)",
+        snprintf(hdr, sizeof hdr, "MCP LIVE http://127.0.0.1:%d/mcp  |  %s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d Chains:%d B64:%d  |  Chron:%s (%d)",
                  mcp_http_port(app->mcp_srv),
                  sc->swarm.runtime_fp[0] ? sc->swarm.runtime_fp : "-",
                  sc->swarm.keys_done, sc->swarm.crypto_done, sc->swarm.locks_done, sc->swarm.dynamic_done,
+                 sc->swarm.chains_done, sc->swarm.b64_decoded_done,
                  sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
                  sc->collab.chron.ncommits);
     } else {
-        snprintf(hdr, sizeof hdr, "Runtime: %s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d  |  Chronicle:%s (%d commits)  |  %d agents",
+        snprintf(hdr, sizeof hdr, "%s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d Chains:%d B64:%d Reach:%d  |  Chron:%s (%d)  |  %d agents",
                  sc->swarm.runtime_fp[0] ? sc->swarm.runtime_fp : "-",
                  sc->swarm.keys_done, sc->swarm.crypto_done, sc->swarm.locks_done, sc->swarm.dynamic_done,
+                 sc->swarm.chains_done, sc->swarm.b64_decoded_done, sc->swarm.reachable_done,
                  sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
                  sc->collab.chron.ncommits, sc->collab.nagents);
     }
@@ -680,7 +683,7 @@ void scalpel_draw_agents(App *app, Rect area) {
             else scalpel_swarm_restart(sc);
         }
         if (ui->hot == ui_get_id(ui, slbl))
-            ui_tooltip(ui, "Control the 6-agent autonomous RE swarm (Scout, Hunter, Deobf, Reverser, Emulator, Auditor)");
+            ui_tooltip(ui, "Control the 8-phase autonomous RE swarm (Scout, Hunter, Deobf, Correlator, Reverser, Emulator, Synthesizer, Auditor)");
     }
     if ((sc->agents_subtab == 0 ? ui_button_primary : ui_button)(ui, "Swarm & Tasks")) sc->agents_subtab = 0;
     if (ui->hot == ui_get_id(ui, "Swarm & Tasks")) ui_tooltip(ui, "Connected agents, region locks, and shared task board");
