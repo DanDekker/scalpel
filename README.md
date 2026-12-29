@@ -29,6 +29,8 @@ make clean
 ./scalpel --mcp-http [PORT] [file] [--session S]  # multi-agent Streamable HTTP + SSE MCP + Chronicle hub
 ./scalpel --dump [file]                           # headless binary analysis dump
 ./scalpel --triage [file]                         # automated security posture & priority target ranking
+./scalpel --swarm [file] [--session S] [--json] [--report-out P] [--chronicle-out P]
+                                                  # headless 8-phase autonomous RE & threat-chain swarm
 ./scalpel --decompile <func|va> [file]            # structured C-like pseudocode + function profile
 ./scalpel --report [file] [--session S]           # export unified Markdown RE & Chronicle report
 ./scalpel --write-demo PATH                       # write synthetic demo ELF64 to PATH
@@ -53,7 +55,7 @@ natively in first-party C99 over three complementary transports:
   blackboard & Chronicle store so multiple separate `--mcp` stdio agents AND
   a live GUI instance collaborate seamlessly.
 
-### Multi-Agent Primitives (50 MCP Tools + Resources + Prompts)
+### Multi-Agent Primitives (64 MCP Tools + Resources + Prompts)
 
 - **RE & Intelligence**: `binary_info`, `open_binary`, `triage_report`,
   `list_sections`, `list_symbols`, `list_functions`, `list_strings`,
@@ -71,12 +73,30 @@ natively in first-party C99 over three complementary transports:
   verification / dispute / rejection), `finding_list`, `message_send`,
   `message_read` (broadcast `*`, direct `agent_id`, or `@role` handoffs),
   `export_report`, `gui_control` (inspect & visually drive the running GUI!).
+- **Deep Autonomy & Dynamic Workflows**: `swarm_run` (8-phase autonomous RE
+  swarm: Scout, Hunter, Deobf, Correlator, Reverser, Emulator, Synthesizer,
+  Auditor), `emu_run_function` (sandboxed x86-64/ARM64 micro-emulator with
+  `seed_text` inputs, XMM/SIMD, pre/post-index writeback & syscall names),
+  `emu_unpack_diff` (exact image unpack byte diffs + optional Chronicle branch
+  patch), `find_call_paths` (BFS entry-to-target reachability),
+  `analyze_secrets_and_iocs` (keys/tokens/Base64/deobf IOCs + xref-linked
+  functions), `decode_data` (Base64/XOR/ADD decoder + IOC classifier),
+  `find_vuln_sinks` (full-binary sink + auth-gate scan),
+  `get_workflow_report` (synthesized attack chains & executive next steps),
+  `inspect_function_deep` (1-call complete function dossier + optional emu),
+  `find_magic_constants` (crypto/hash/VM/protocol constants in code & data),
+  `diff_binary_regions` (byte diff + entropy + constant XOR hint),
+  `trace_data_xrefs_recursive` (N-hop data-ref -> caller taint graph),
+  `batch_annotate` (atomic multi-annotation + Chronicle commit), and
+  `auto_analyze_overlay` (trailing overlay detection, entropy & magics).
 - **MCP Resources & Prompts**: `scalpel://binary/info`,
   `scalpel://binary/triage`, `scalpel://collab/state`,
   `scalpel://collab/report`, `scalpel://chronicle/status`,
   `scalpel://chronicle/bundle`, `scalpel://function/{va}/pseudocode`, plus
   built-in prompts (`triage-binary`, `analyze-function`, `deobfuscate-binary`,
-  `multi-agent-coordinate`, `multi-agent-worker`).
+  `multi-agent-coordinate`, `multi-agent-worker`, `hunt-secrets-and-crypto`,
+  `trace-attack-surface`, `dynamic-unpack-and-diff`, `audit-vulnerabilities`,
+  `reverse-crypto-routine`, `inspect-overlay-and-payloads`).
 
 ## Chronicle — Proprietary Spacetime Version Control
 
