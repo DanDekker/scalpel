@@ -21,8 +21,10 @@ typedef struct {
     EmuResolveFn      resolve_fn;
     void             *resolve_ctx;
     bool              is_arm64;
+    bool              is_x86_32;
 
     uint64_t xreg[16];     /* x86-64: rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15 */
+    uint8_t  xmm[16][16];  /* SSE/XMM0..15 for SIMD stack strings & xorps/pxor */
     uint64_t areg[32];     /* ARM64: x0..x30, sp(31) */
     uint64_t pc;
     bool     zf, sf, cf, of;
@@ -32,10 +34,15 @@ typedef struct {
     uint8_t  heap[EMU_HEAP_SIZE];
     uint8_t  heap_dirty[EMU_HEAP_SIZE];
     uint32_t heap_bump;
+    uint32_t dirty_writes;
 
     /* Sparse copy-on-write overlay for writes to mapped binary image memory */
     EmuOvByte ov[EMU_OV_CAP];
     int       nov;
+
+    /* Unique PC coverage set */
+    uint64_t  seen_pcs[512];
+    int       nseen_pcs;
 } EmuCpu;
 
 static bool ci_has(const char *hay, const char *needle) {
@@ -83,12 +90,14 @@ static bool mem_wr8(EmuCpu *c, uint64_t va, uint8_t v, EmuTrace *tr) {
         size_t idx = (size_t)(va - EMU_STACK_BASE);
         c->stack[idx] = v;
         c->stack_dirty[idx] = 1;
+        c->dirty_writes++;
         return true;
     }
     if (va >= EMU_HEAP_BASE && va < EMU_HEAP_BASE + EMU_HEAP_SIZE) {
         size_t idx = (size_t)(va - EMU_HEAP_BASE);
         c->heap[idx] = v;
         c->heap_dirty[idx] = 1;
+        c->dirty_writes++;
         return true;
     }
     /* Write into copy-on-write overlay (never mutates c->bin->data!) */
@@ -383,6 +392,44 @@ static void resolve_target_name(const EmuCpu *c, uint64_t va, char *out, size_t 
     snprintf(out, cap, "sub_%llx", (unsigned long long)va);
 }
 
+static const char *lookup_syscall_name(const EmuCpu *c, uint64_t nr) {
+    bool is_mac = (c->bin->format == BIN_MACHO32 || c->bin->format == BIN_MACHO64 || c->bin->format == BIN_FAT);
+    if (is_mac) {
+        uint64_t id = nr & 0xFFFFFFULL;
+        switch (id) {
+        case 1: return "exit"; case 2: return "fork"; case 3: return "read";
+        case 4: return "write"; case 5: return "open"; case 6: return "close";
+        case 10: return "unlink"; case 20: return "getpid"; case 24: return "getuid";
+        case 26: return "ptrace"; case 37: return "kill"; case 59: return "execve";
+        case 73: return "munmap"; case 74: return "mprotect"; case 97: return "socket";
+        case 98: return "connect"; case 197: return "mmap"; case 202: return "sysctl";
+        default: return NULL;
+        }
+    }
+    if (c->is_arm64) {
+        switch (nr) {
+        case 56: return "openat"; case 57: return "close"; case 63: return "read";
+        case 64: return "write"; case 93: return "exit"; case 94: return "exit_group";
+        case 117: return "ptrace"; case 129: return "kill"; case 167: return "prctl";
+        case 172: return "getpid"; case 174: return "getuid"; case 198: return "socket";
+        case 203: return "connect"; case 220: return "clone"; case 221: return "execve";
+        case 222: return "mmap"; case 226: return "mprotect";
+        default: return NULL;
+        }
+    }
+    switch (nr) {
+    case 0: return "read"; case 1: return "write"; case 2: return "open";
+    case 3: return "close"; case 9: return "mmap"; case 10: return "mprotect";
+    case 11: return "munmap"; case 39: return "getpid"; case 41: return "socket";
+    case 42: return "connect"; case 44: return "sendto"; case 45: return "recvfrom";
+    case 56: return "clone"; case 57: return "fork"; case 59: return "execve";
+    case 60: return "exit"; case 62: return "kill"; case 87: return "unlink";
+    case 101: return "ptrace"; case 102: return "getuid"; case 157: return "prctl";
+    case 231: return "exit_group"; case 257: return "openat";
+    default: return NULL;
+    }
+}
+
 static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_va,
                                   bool is_syscall, EmuTrace *tr) {
     EmuCallEvent ev;
@@ -395,6 +442,11 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
 
     if (c->is_arm64) {
         a0 = c->areg[0]; a1 = c->areg[1]; a2 = c->areg[2]; a3 = c->areg[3];
+    } else if (c->is_x86_32) {
+        a0 = mem_rd(c, c->xreg[4] + 4, 4);
+        a1 = mem_rd(c, c->xreg[4] + 8, 4);
+        a2 = mem_rd(c, c->xreg[4] + 12, 4);
+        a3 = mem_rd(c, c->xreg[4] + 16, 4);
     } else if (c->bin->format == BIN_PE32 || c->bin->format == BIN_PE64) {
         /* Windows x64 ABI: rcx, rdx, r8, r9 */
         a0 = c->xreg[1]; a1 = c->xreg[2]; a2 = c->xreg[8]; a3 = c->xreg[9];
@@ -407,7 +459,12 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
     if (is_syscall) {
         bool is_mac = (c->bin->format == BIN_MACHO32 || c->bin->format == BIN_MACHO64 || c->bin->format == BIN_FAT);
         uint64_t nr = c->is_arm64 ? (is_mac ? c->areg[16] : c->areg[8]) : c->xreg[0];
-        snprintf(ev.target_name, sizeof ev.target_name, "syscall(%llu)", (unsigned long long)nr);
+        const char *sname = lookup_syscall_name(c, nr);
+        if (sname)
+            snprintf(ev.target_name, sizeof ev.target_name, "syscall:%s(%llu)", sname, (unsigned long long)nr);
+        else
+            snprintf(ev.target_name, sizeof ev.target_name, "syscall(%llu)", (unsigned long long)nr);
+        if (sname && !strcmp(sname, "ptrace")) tr->hit_antidebug = true;
         tr->hit_syscall = true;
         handled_stub = true;
     } else {
@@ -422,13 +479,14 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
     if (!is_syscall) {
         const char *nm = ev.target_name;
         if (ci_has(nm, "IsDebuggerPresent") || ci_has(nm, "CheckRemoteDebuggerPresent") ||
-            ci_has(nm, "ptrace")) {
+            ci_has(nm, "ptrace") || ci_has(nm, "NtQueryInformationProcess")) {
             tr->hit_antidebug = true;
             ret = 0; /* bypass anti-debug inside sandbox so payload continues! */
             handled_stub = true;
-        } else if (ci_has(nm, "malloc") || ci_has(nm, "calloc") || ci_has(nm, "VirtualAlloc") ||
-                   ci_has(nm, "HeapAlloc") || ci_has(nm, "mmap")) {
-            uint64_t sz = ci_has(nm, "VirtualAlloc") || ci_has(nm, "mmap") ? a1 : a0;
+        } else if (ci_has(nm, "malloc") || ci_has(nm, "calloc") || ci_has(nm, "realloc") ||
+                   ci_has(nm, "VirtualAlloc") || ci_has(nm, "HeapAlloc") || ci_has(nm, "mmap")) {
+            uint64_t sz = ci_has(nm, "VirtualAlloc") || ci_has(nm, "mmap") ? a1
+                        : ci_has(nm, "calloc") ? (a0 * a1) : a0;
             ret = heap_alloc(c, sz);
             handled_stub = true;
         } else if (ci_has(nm, "strlen")) {
@@ -436,6 +494,30 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
             uint8_t b = 0;
             while (k < 512 && mem_rd8(c, a0 + k, &b) && b != 0) k++;
             ret = k;
+            handled_stub = true;
+        } else if (ci_has(nm, "strcmp") || ci_has(nm, "strncmp") || ci_has(nm, "memcmp")) {
+            uint64_t k = 0, lim = ci_has(nm, "strcmp") ? 256 : (a2 < 256 ? a2 : 256);
+            int diff = 0;
+            while (k < lim) {
+                uint8_t b1 = 0, b2 = 0;
+                mem_rd8(c, a0 + k, &b1);
+                mem_rd8(c, a1 + k, &b2);
+                if (b1 != b2) { diff = (int)b1 - (int)b2; break; }
+                if (ci_has(nm, "strcmp") && b1 == 0) break;
+                if (ci_has(nm, "strncmp") && b1 == 0) break;
+                k++;
+            }
+            ret = (uint64_t)(int64_t)diff;
+            handled_stub = true;
+        } else if (ci_has(nm, "strchr")) {
+            uint64_t k = 0;
+            uint8_t b = 0, want = (uint8_t)(a1 & 0xffu);
+            ret = 0;
+            while (k < 256 && mem_rd8(c, a0 + k, &b)) {
+                if (b == want) { ret = a0 + k; break; }
+                if (b == 0) break;
+                k++;
+            }
             handled_stub = true;
         } else if (ci_has(nm, "memcpy") || ci_has(nm, "memmove")) {
             uint64_t k, lim = a2 < 512 ? a2 : 512;
@@ -447,8 +529,8 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
             ret = a0;
             handled_stub = true;
         } else if (ci_has(nm, "strcpy") || ci_has(nm, "strncpy")) {
-            uint64_t k = 0;
-            while (k < 256) {
+            uint64_t k = 0, lim = ci_has(nm, "strncpy") ? (a2 < 256 ? a2 : 256) : 256;
+            while (k < lim) {
                 uint8_t b = 0;
                 mem_rd8(c, a1 + k, &b);
                 mem_wr8(c, a0 + k, b, tr);
@@ -462,13 +544,26 @@ static bool handle_api_or_syscall(EmuCpu *c, uint64_t call_va, uint64_t target_v
             for (k = 0; k < lim; k++) mem_wr8(c, a0 + k, (uint8_t)(a1 & 0xffu), tr);
             ret = a0;
             handled_stub = true;
+        } else if (ci_has(nm, "free")) {
+            ret = 0;
+            handled_stub = true;
         } else if (ci_has(nm, "CreateMutex") || ci_has(nm, "OpenMutex") ||
                    ci_has(nm, "pthread_mutex") || ci_has(nm, "os_unfair_lock") ||
                    ci_has(nm, "EnterCriticalSection") || ci_has(nm, "LoadLibrary") ||
                    ci_has(nm, "GetProcAddress") || ci_has(nm, "dlopen") || ci_has(nm, "dlsym") ||
-                   ci_has(nm, "socket") || ci_has(nm, "connect") || ci_has(nm, "Crypt") ||
-                   ci_has(nm, "EVP_") || ci_has(nm, "printf") || ci_has(nm, "puts") ||
-                   ci_has(nm, "write") || ci_has(nm, "fopen") || ci_has(nm, "open")) {
+                   ci_has(nm, "socket") || ci_has(nm, "connect") || ci_has(nm, "WSAStartup") ||
+                   ci_has(nm, "InternetOpen") || ci_has(nm, "InternetConnect") ||
+                   ci_has(nm, "HttpOpen") || ci_has(nm, "WinHttp") || ci_has(nm, "URLDownload") ||
+                   ci_has(nm, "Crypt") || ci_has(nm, "BCrypt") || ci_has(nm, "EVP_") ||
+                   ci_has(nm, "printf") || ci_has(nm, "puts") || ci_has(nm, "write") ||
+                   ci_has(nm, "fopen") || ci_has(nm, "open") || ci_has(nm, "CreateFile") ||
+                   ci_has(nm, "ReadFile") || ci_has(nm, "WriteFile") ||
+                   ci_has(nm, "RegOpen") || ci_has(nm, "RegSet") ||
+                   ci_has(nm, "VirtualProtect") || ci_has(nm, "mprotect") ||
+                   ci_has(nm, "CreateProcess") || ci_has(nm, "CreateRemoteThread") ||
+                   ci_has(nm, "WriteProcessMemory") || ci_has(nm, "WinExec") ||
+                   ci_has(nm, "ShellExecute") || ci_has(nm, "system") ||
+                   ci_has(nm, "popen") || ci_has(nm, "execve") || ci_has(nm, "send") || ci_has(nm, "recv")) {
             ret = 1;
             handled_stub = true;
         } else {
@@ -555,8 +650,23 @@ static int cmp_ov_va(const void *pa, const void *pb) {
 
 static void harvest_overlay(EmuCpu *c, EmuTrace *tr) {
     int i = 0;
-    if (c->nov < 4) return;
+    if (c->nov <= 0) return;
     qsort(c->ov, (size_t)c->nov, sizeof(EmuOvByte), cmp_ov_va);
+    /* Export exact unpack byte-patch diffs (VA, orig, val) for changed image bytes. */
+    for (i = 0; i < c->nov && tr->npatches < EMU_MAX_PATCHES; i++) {
+        size_t off = 0;
+        uint8_t orig = 0;
+        if (binary_va_to_off(c->bin, c->ov[i].va, &off) && off < c->bin->len)
+            orig = c->bin->data[off];
+        if (orig != c->ov[i].val) {
+            tr->patches[tr->npatches].va = c->ov[i].va;
+            tr->patches[tr->npatches].orig = orig;
+            tr->patches[tr->npatches].val = c->ov[i].val;
+            tr->npatches++;
+        }
+    }
+    if (c->nov < 4) return;
+    i = 0;
     while (i < c->nov && tr->nbufs < EMU_MAX_BUFS) {
         uint8_t tmp[256];
         int len = 0;
@@ -588,18 +698,48 @@ static void split_ops(const char *ops_in, char *o1, size_t c1, char *o2, size_t 
     trim_ws(o1); trim_ws(o2); trim_ws(o3);
 }
 
+static int parse_xmm_reg(const char *tok) {
+    if (strncmp(tok, "xmm", 3) == 0 && isdigit((unsigned char)tok[3])) {
+        char *end = NULL;
+        unsigned long idx = strtoul(tok + 3, &end, 10);
+        if (end && *end == '\0' && idx <= 15) return (int)idx;
+    }
+    return -1;
+}
+
+static bool eval_x86_cc(const EmuCpu *c, const char *cc) {
+    if (!strcmp(cc, "e") || !strcmp(cc, "z")) return c->zf;
+    if (!strcmp(cc, "ne") || !strcmp(cc, "nz")) return !c->zf;
+    if (!strcmp(cc, "l") || !strcmp(cc, "nge")) return (c->sf != c->of);
+    if (!strcmp(cc, "ge") || !strcmp(cc, "nl")) return (c->sf == c->of);
+    if (!strcmp(cc, "le") || !strcmp(cc, "ng")) return c->zf || (c->sf != c->of);
+    if (!strcmp(cc, "g") || !strcmp(cc, "nle")) return !c->zf && (c->sf == c->of);
+    if (!strcmp(cc, "b") || !strcmp(cc, "c") || !strcmp(cc, "nae")) return c->cf;
+    if (!strcmp(cc, "ae") || !strcmp(cc, "nc") || !strcmp(cc, "nb")) return !c->cf;
+    if (!strcmp(cc, "be") || !strcmp(cc, "na")) return c->cf || c->zf;
+    if (!strcmp(cc, "a") || !strcmp(cc, "nbe")) return !c->cf && !c->zf;
+    if (!strcmp(cc, "s")) return c->sf;
+    if (!strcmp(cc, "ns")) return !c->sf;
+    if (!strcmp(cc, "o")) return c->of;
+    if (!strcmp(cc, "no")) return !c->of;
+    return false;
+}
+
 static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) {
     char mn[32], ops[128], o1[80], o2[80], o3[64];
     const char *p = ins->text, *sp;
     uint64_t next_pc = c->pc + (uint64_t)(ins->len > 0 ? ins->len : 1);
     uint64_t v1 = 0, v2 = 0, res = 0;
     int w1 = 8, w2 = 8;
+    int sw = c->is_x86_32 ? 4 : 8;
+    bool has_rep = false, has_repne = false;
 
     while (*p == ' ') p++;
-    /* Skip prefixes like lock/rep/repne */
+    /* Track repeat prefixes so rep movsb/stosb execute real bounded loops */
     if (!strncmp(p, "lock ", 5)) p += 5;
-    else if (!strncmp(p, "rep ", 4)) p += 4;
-    else if (!strncmp(p, "repne ", 6)) p += 6;
+    else if (!strncmp(p, "rep ", 4)) { has_rep = true; p += 4; }
+    else if (!strncmp(p, "repe ", 5) || !strncmp(p, "repz ", 5)) { has_rep = true; p += 5; }
+    else if (!strncmp(p, "repne ", 6) || !strncmp(p, "repnz ", 6)) { has_repne = true; p += 6; }
     sp = strchr(p, ' ');
     if (sp) {
         size_t ml = (size_t)(sp - p);
@@ -612,29 +752,41 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
     }
     split_ops(ops, o1, sizeof o1, o2, sizeof o2, o3, sizeof o3);
 
-    if (!strcmp(mn, "nop") || !strcmp(mn, "endbr64") || !strcmp(mn, "pause")) {
+    if (!strcmp(mn, "nop") || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32") || !strcmp(mn, "pause") || !strcmp(mn, "cld")) {
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "rdtsc") || !strcmp(mn, "cpuid")) {
+    if (!strcmp(mn, "rdtsc") || !strcmp(mn, "rdtscp") || !strcmp(mn, "cpuid") ||
+        !strcmp(mn, "sidt") || !strcmp(mn, "sgdt") || !strcmp(mn, "sldt")) {
         tr->hit_antidebug = true;
         c->xreg[0] = 0x12345678ULL;
         c->xreg[2] = 0;
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "syscall") || !strcmp(mn, "int")) {
+    if (!strcmp(mn, "syscall") || !strcmp(mn, "int") || !strcmp(mn, "sysenter")) {
+        if (!strcmp(mn, "int") && (!strcmp(o1, "0x2d") || !strcmp(o1, "3")))
+            tr->hit_antidebug = true;
         handle_api_or_syscall(c, c->pc, 0, true, tr);
         c->pc = next_pc;
         return true;
     }
+    if (!strcmp(mn, "leave")) {
+        c->xreg[4] = c->xreg[5];
+        v1 = mem_rd(c, c->xreg[4], sw);
+        c->xreg[4] += (uint64_t)sw;
+        c->xreg[5] = c->is_x86_32 ? (v1 & 0xffffffffu) : v1;
+        c->pc = next_pc;
+        return true;
+    }
     if (!strcmp(mn, "ret") || !strcmp(mn, "retn")) {
-        uint64_t ret_va = mem_rd(c, c->xreg[4], 8);
-        c->xreg[4] += 8;
+        uint64_t ret_va = mem_rd(c, c->xreg[4], sw);
+        c->xreg[4] += (uint64_t)sw;
+        if (o1[0] && parse_imm(o1, &v1)) c->xreg[4] += v1; /* stdcall ret imm16 */
         if (ret_va == EMU_SENTINEL_RET || *call_depth <= 0) {
-            tr->ret_val = c->xreg[0];
+            tr->ret_val = c->is_x86_32 ? (c->xreg[0] & 0xffffffffu) : c->xreg[0];
             snprintf(tr->stop_reason, sizeof tr->stop_reason, "returned (rax=0x%llx)",
-                     (unsigned long long)c->xreg[0]);
+                     (unsigned long long)tr->ret_val);
             return false;
         }
         (*call_depth)--;
@@ -642,24 +794,123 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
         return true;
     }
     if (!strcmp(mn, "push")) {
-        if (x86_read_op(c, o1, next_pc, 8, &v1, &w1)) {
-            c->xreg[4] -= 8;
-            mem_wr(c, c->xreg[4], v1, 8, tr);
+        if (x86_read_op(c, o1, next_pc, sw, &v1, &w1)) {
+            c->xreg[4] -= (uint64_t)sw;
+            mem_wr(c, c->xreg[4], v1, sw, tr);
         }
         c->pc = next_pc;
         return true;
     }
     if (!strcmp(mn, "pop")) {
-        v1 = mem_rd(c, c->xreg[4], 8);
-        c->xreg[4] += 8;
-        x86_write_op(c, o1, next_pc, 8, v1, tr);
+        v1 = mem_rd(c, c->xreg[4], sw);
+        c->xreg[4] += (uint64_t)sw;
+        x86_write_op(c, o1, next_pc, sw, v1, tr);
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "rep") || !strcmp(mn, "stosb") || !strcmp(mn, "stosd") || !strcmp(mn, "movsb") || !strcmp(mn, "movsd")) {
+        if (!strcmp(mn, "stosb") || !strcmp(mn, "stosd")) {
+            int bw = !strcmp(mn, "stosb") ? 1 : 4;
+            uint64_t cnt = has_rep ? (c->xreg[1] < 512 ? c->xreg[1] : 512) : 1;
+            uint64_t k;
+            for (k = 0; k < cnt; k++) {
+                mem_wr(c, c->xreg[7], c->xreg[0], bw, tr);
+                c->xreg[7] += (uint64_t)bw;
+            }
+            if (has_rep) c->xreg[1] -= cnt;
+            c->pc = next_pc;
+            return true;
+        }
+        if (!strcmp(mn, "movsb") || !strcmp(mn, "movsd")) {
+            int bw = !strcmp(mn, "movsb") ? 1 : 4;
+            uint64_t cnt = has_rep ? (c->xreg[1] < 512 ? c->xreg[1] : 512) : 1;
+            uint64_t k;
+            for (k = 0; k < cnt; k++) {
+                mem_wr(c, c->xreg[7], mem_rd(c, c->xreg[6], bw), bw, tr);
+                c->xreg[6] += (uint64_t)bw;
+                c->xreg[7] += (uint64_t)bw;
+            }
+            if (has_rep) c->xreg[1] -= cnt;
+            c->pc = next_pc;
+            return true;
+        }
+        (void)has_repne;
+    }
+    if (!strcmp(mn, "xorps") || !strcmp(mn, "xorpd") || !strcmp(mn, "pxor") ||
+        !strcmp(mn, "movdqa") || !strcmp(mn, "movdqu") || !strcmp(mn, "movups") ||
+        !strcmp(mn, "movaps") || !strcmp(mn, "por") || !strcmp(mn, "pand")) {
+        int xd = parse_xmm_reg(o1), xs = parse_xmm_reg(o2);
+        uint64_t addr = 0;
+        int k;
+        if (xd >= 0 && xs >= 0) {
+            for (k = 0; k < 16; k++) {
+                if (!strcmp(mn, "xorps") || !strcmp(mn, "xorpd") || !strcmp(mn, "pxor"))
+                    c->xmm[xd][k] ^= c->xmm[xs][k];
+                else if (!strcmp(mn, "por")) c->xmm[xd][k] |= c->xmm[xs][k];
+                else if (!strcmp(mn, "pand")) c->xmm[xd][k] &= c->xmm[xs][k];
+                else c->xmm[xd][k] = c->xmm[xs][k];
+            }
+        } else if (xd >= 0 && eval_x86_mem(c, o2, next_pc, &addr)) {
+            for (k = 0; k < 16; k++) {
+                uint8_t b = 0;
+                mem_rd8(c, addr + (uint64_t)k, &b);
+                if (!strcmp(mn, "xorps") || !strcmp(mn, "xorpd") || !strcmp(mn, "pxor"))
+                    c->xmm[xd][k] ^= b;
+                else if (!strcmp(mn, "por")) c->xmm[xd][k] |= b;
+                else if (!strcmp(mn, "pand")) c->xmm[xd][k] &= b;
+                else c->xmm[xd][k] = b;
+            }
+        } else if (xs >= 0 && eval_x86_mem(c, o1, next_pc, &addr)) {
+            for (k = 0; k < 16; k++)
+                mem_wr8(c, addr + (uint64_t)k, c->xmm[xs][k], tr);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "cbw")) { c->xreg[0] = (c->xreg[0] & ~0xffffULL) | ((uint64_t)(int16_t)(int8_t)c->xreg[0] & 0xffffu); c->pc = next_pc; return true; }
+    if (!strcmp(mn, "cwde")) { c->xreg[0] = (uint64_t)(uint32_t)(int32_t)(int16_t)c->xreg[0]; c->pc = next_pc; return true; }
+    if (!strcmp(mn, "cdqe")) { c->xreg[0] = (uint64_t)(int64_t)(int32_t)c->xreg[0]; c->pc = next_pc; return true; }
+    if (!strcmp(mn, "cdq")) { c->xreg[2] = ((int32_t)c->xreg[0] < 0) ? 0xffffffffULL : 0ULL; c->pc = next_pc; return true; }
+    if (!strcmp(mn, "cqo")) { c->xreg[2] = ((int64_t)c->xreg[0] < 0) ? ~0ULL : 0ULL; c->pc = next_pc; return true; }
+    if (!strcmp(mn, "bswap")) {
+        int r, w = 4; bool h8 = false;
+        r = parse_x86_reg(o1, &w, &h8);
+        if (r >= 0) {
+            uint64_t v = x86_get_reg(c, r, w, false), o = 0;
+            int k;
+            for (k = 0; k < w; k++) o = (o << 8) | ((v >> (k * 8)) & 0xffu);
+            x86_set_reg(c, r, w, false, o);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "xchg")) {
+        int r1, r2, rw1 = 8, rw2 = 8; bool h1 = false, h2 = false;
+        r1 = parse_x86_reg(o1, &rw1, &h1);
+        r2 = parse_x86_reg(o2, &rw2, &h2);
+        if (r1 >= 0 && r2 >= 0) {
+            uint64_t a = x86_get_reg(c, r1, rw1, h1), b = x86_get_reg(c, r2, rw2, h2);
+            x86_set_reg(c, r1, rw1, h1, b);
+            x86_set_reg(c, r2, rw2, h2, a);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strncmp(mn, "cmov", 4)) {
+        if (eval_x86_cc(c, mn + 4) && x86_read_op(c, o2, next_pc, sw, &v2, &w2))
+            x86_write_op(c, o1, next_pc, w2, v2, tr);
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strncmp(mn, "set", 3) && mn[3] != '\0') {
+        x86_write_op(c, o1, next_pc, 1, eval_x86_cc(c, mn + 3) ? 1u : 0u, tr);
         c->pc = next_pc;
         return true;
     }
     if (!strcmp(mn, "lea")) {
         uint64_t ea = 0;
         if (eval_x86_mem(c, o2, next_pc, &ea))
-            x86_write_op(c, o1, next_pc, 8, ea, tr);
+            x86_write_op(c, o1, next_pc, sw, ea, tr);
         c->pc = next_pc;
         return true;
     }
@@ -736,15 +987,56 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "imul")) {
+    if (!strcmp(mn, "imul") || !strcmp(mn, "mul")) {
         if (o3[0] && x86_read_op(c, o2, next_pc, 8, &v1, &w1) && x86_read_op(c, o3, next_pc, w1, &v2, &w2)) {
             res = (uint64_t)((int64_t)v1 * (int64_t)v2);
             x86_write_op(c, o1, next_pc, w1, res, tr);
         } else if (o2[0] && x86_read_op(c, o1, next_pc, 8, &v1, &w1) && x86_read_op(c, o2, next_pc, w1, &v2, &w2)) {
             res = (uint64_t)((int64_t)v1 * (int64_t)v2);
             x86_write_op(c, o1, next_pc, w1, res, tr);
+        } else if (!o2[0] && x86_read_op(c, o1, next_pc, sw, &v1, &w1)) {
+            c->xreg[0] = (w1 == 4) ? ((c->xreg[0] & 0xffffffffu) * (v1 & 0xffffffffu))
+                                   : (c->xreg[0] * v1);
         }
         c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "div") || !strcmp(mn, "idiv")) {
+        if (x86_read_op(c, o1, next_pc, sw, &v1, &w1) && v1 != 0) {
+            if (!strcmp(mn, "idiv")) {
+                int64_t num = (w1 == 4) ? (int64_t)(int32_t)c->xreg[0] : (int64_t)c->xreg[0];
+                int64_t den = (w1 == 4) ? (int64_t)(int32_t)v1 : (int64_t)v1;
+                if (!(num == INT64_MIN && den == -1)) {
+                    c->xreg[0] = (uint64_t)(num / den);
+                    c->xreg[2] = (uint64_t)(num % den);
+                }
+            } else {
+                uint64_t num = (w1 == 4) ? (c->xreg[0] & 0xffffffffu) : c->xreg[0];
+                uint64_t den = (w1 == 4) ? (v1 & 0xffffffffu) : v1;
+                c->xreg[0] = num / den;
+                c->xreg[2] = num % den;
+            }
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "adc") || !strcmp(mn, "sbb")) {
+        if (x86_read_op(c, o1, next_pc, 8, &v1, &w1) && x86_read_op(c, o2, next_pc, w1, &v2, &w2)) {
+            uint64_t cin = c->cf ? 1ULL : 0ULL;
+            if (!strcmp(mn, "adc")) { res = v1 + v2 + cin; c->cf = (res < v1 || (cin && res == v1)); }
+            else { res = v1 - v2 - cin; c->cf = (v1 < v2 + cin); }
+            x86_write_op(c, o1, next_pc, w1, res, tr);
+            update_flags(c, res, w1);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if ((!strcmp(mn, "loop") || !strcmp(mn, "loope") || !strcmp(mn, "loopne")) && ins->has_target) {
+        c->xreg[1] = c->is_x86_32 ? ((c->xreg[1] - 1) & 0xffffffffu) : (c->xreg[1] - 1);
+        bool take = (c->xreg[1] != 0);
+        if (!strcmp(mn, "loope")) take = take && c->zf;
+        else if (!strcmp(mn, "loopne")) take = take && !c->zf;
+        c->pc = take ? ins->target : next_pc;
         return true;
     }
     if (!strcmp(mn, "cmp")) {
@@ -768,20 +1060,22 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
     if (!strcmp(mn, "call")) {
         uint64_t tgt = ins->has_target ? ins->target : 0;
         bool indirect = !ins->has_target;
-        if (indirect) x86_read_op(c, o1, next_pc, 8, &tgt, &w1);
+        if (indirect) x86_read_op(c, o1, next_pc, sw, &tgt, &w1);
+        /* Resolve RIP-relative GOT/IAT import stubs when slot is uninitialized (0). */
+        if (indirect && !tgt && ins->has_ref) tgt = ins->ref;
         if (indirect && tgt && tr->nindirects < EMU_MAX_INDIRECTS) {
             tr->indirects[tr->nindirects].from_va = c->pc;
             tr->indirects[tr->nindirects].to_va = tgt;
             tr->indirects[tr->nindirects].is_call = true;
             tr->nindirects++;
         }
-        if (!tgt || handle_api_or_syscall(c, c->pc, tgt, false, tr) || *call_depth >= 3) {
+        if (!tgt || handle_api_or_syscall(c, c->pc, tgt, false, tr) || *call_depth >= 4) {
             c->pc = next_pc;
             return true;
         }
-        /* Enter local internal callee up to depth 3 */
-        c->xreg[4] -= 8;
-        mem_wr(c, c->xreg[4], next_pc, 8, tr);
+        /* Enter local internal callee up to depth 4 */
+        c->xreg[4] -= (uint64_t)sw;
+        mem_wr(c, c->xreg[4], next_pc, sw, tr);
         (*call_depth)++;
         c->pc = tgt;
         return true;
@@ -789,7 +1083,20 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
     if (!strcmp(mn, "jmp")) {
         uint64_t tgt = ins->has_target ? ins->target : 0;
         bool indirect = !ins->has_target;
-        if (indirect) x86_read_op(c, o1, next_pc, 8, &tgt, &w1);
+        if (indirect) x86_read_op(c, o1, next_pc, sw, &tgt, &w1);
+        if (indirect && !tgt && ins->has_ref) {
+            tgt = ins->ref;
+            /* PLT/IAT thunk tail-call: treat as stubbed API call and return to caller! */
+            handle_api_or_syscall(c, c->pc, tgt, false, tr);
+            if (*call_depth > 0) {
+                uint64_t ret_va = mem_rd(c, c->xreg[4], sw);
+                c->xreg[4] += (uint64_t)sw;
+                (*call_depth)--;
+                c->pc = ret_va;
+                return ret_va != EMU_SENTINEL_RET;
+            }
+            return false;
+        }
         if (indirect && tgt && tr->nindirects < EMU_MAX_INDIRECTS) {
             tr->indirects[tr->nindirects].from_va = c->pc;
             tr->indirects[tr->nindirects].to_va = tgt;
@@ -802,20 +1109,7 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
     }
     /* Conditional jumps */
     if (mn[0] == 'j' && ins->has_target) {
-        bool take = false;
-        if (!strcmp(mn, "je") || !strcmp(mn, "jz")) take = c->zf;
-        else if (!strcmp(mn, "jne") || !strcmp(mn, "jnz")) take = !c->zf;
-        else if (!strcmp(mn, "jl") || !strcmp(mn, "jnge")) take = (c->sf != c->of);
-        else if (!strcmp(mn, "jge") || !strcmp(mn, "jnl")) take = (c->sf == c->of);
-        else if (!strcmp(mn, "jle") || !strcmp(mn, "jng")) take = c->zf || (c->sf != c->of);
-        else if (!strcmp(mn, "jg") || !strcmp(mn, "jnle")) take = !c->zf && (c->sf == c->of);
-        else if (!strcmp(mn, "jb") || !strcmp(mn, "jc") || !strcmp(mn, "jnae")) take = c->cf;
-        else if (!strcmp(mn, "jae") || !strcmp(mn, "jnc") || !strcmp(mn, "jnb")) take = !c->cf;
-        else if (!strcmp(mn, "jbe") || !strcmp(mn, "jna")) take = c->cf || c->zf;
-        else if (!strcmp(mn, "ja") || !strcmp(mn, "jnbe")) take = !c->cf && !c->zf;
-        else if (!strcmp(mn, "js")) take = c->sf;
-        else if (!strcmp(mn, "jns")) take = !c->sf;
-        c->pc = take ? ins->target : next_pc;
+        c->pc = eval_x86_cc(c, mn + 1) ? ins->target : next_pc;
         return true;
     }
 
@@ -824,13 +1118,15 @@ static bool step_x86(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) 
 }
 
 /* ---------------- Step: ARM64 Instruction ---------------- */
-static bool eval_arm_mem(const EmuCpu *c, const char *op, uint64_t *out_addr) {
+static bool eval_arm_mem_wb(EmuCpu *c, const char *op, uint64_t *out_addr,
+                            int *out_wb_reg, uint64_t *out_wb_val) {
     const char *lb = strchr(op, '[');
     const char *rb = lb ? strchr(lb, ']') : NULL;
     char inner[96], p1[48], p2[48], p3[32];
     int r1, r2, w1 = 8, w2 = 8;
     uint64_t base = 0, disp = 0;
     size_t len;
+    if (out_wb_reg) *out_wb_reg = -1;
     if (!lb || !rb || rb <= lb + 1) return false;
     len = (size_t)(rb - lb - 1);
     if (len >= sizeof inner) len = sizeof inner - 1;
@@ -844,7 +1140,42 @@ static bool eval_arm_mem(const EmuCpu *c, const char *op, uint64_t *out_addr) {
         else parse_imm(p2, &disp);
     }
     *out_addr = base + disp;
+    /* Pre-index writeback: [sp, #-0x20]! */
+    if (rb[1] == '!' && out_wb_reg && out_wb_val) {
+        *out_wb_reg = r1;
+        *out_wb_val = base + disp;
+    } else if (rb[1] == ',' && out_wb_reg && out_wb_val) {
+        /* Post-index writeback: [x1], #1 */
+        char post[48];
+        uint64_t pdisp = 0;
+        snprintf(post, sizeof post, "%s", rb + 2);
+        trim_ws(post);
+        if (parse_imm(post, &pdisp)) {
+            *out_addr = base;
+            *out_wb_reg = r1;
+            *out_wb_val = base + pdisp;
+        }
+    }
     return true;
+}
+
+static bool eval_arm_cc(const EmuCpu *c, const char *cc) {
+    if (!strcmp(cc, "eq")) return c->zf;
+    if (!strcmp(cc, "ne")) return !c->zf;
+    if (!strcmp(cc, "lt")) return (c->sf != c->of);
+    if (!strcmp(cc, "ge")) return (c->sf == c->of);
+    if (!strcmp(cc, "le")) return c->zf || (c->sf != c->of);
+    if (!strcmp(cc, "gt")) return !c->zf && (c->sf == c->of);
+    if (!strcmp(cc, "lo") || !strcmp(cc, "cc")) return !c->cf;
+    if (!strcmp(cc, "hs") || !strcmp(cc, "cs")) return c->cf;
+    if (!strcmp(cc, "hi")) return c->cf && !c->zf;
+    if (!strcmp(cc, "ls")) return !c->cf || c->zf;
+    if (!strcmp(cc, "mi")) return c->sf;
+    if (!strcmp(cc, "pl")) return !c->sf;
+    if (!strcmp(cc, "vs")) return c->of;
+    if (!strcmp(cc, "vc")) return !c->of;
+    if (!strcmp(cc, "al")) return true;
+    return false;
 }
 
 static bool arm_read_val(const EmuCpu *c, const char *op, uint64_t *out) {
@@ -854,11 +1185,11 @@ static bool arm_read_val(const EmuCpu *c, const char *op, uint64_t *out) {
 }
 
 static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth) {
-    char mn[32], ops[128], o1[64], o2[64], o3[64];
+    char mn[32], ops[128], o1[64], o2[64], o3[64], o4[48];
     const char *p = ins->text, *sp;
     uint64_t next_pc = c->pc + 4;
-    uint64_t v1 = 0, v2 = 0, res = 0, addr = 0;
-    int r1 = -1, w1 = 8;
+    uint64_t v1 = 0, v2 = 0, res = 0, addr = 0, wb_val = 0;
+    int r1 = -1, w1 = 8, wb_reg = -1;
 
     while (*p == ' ') p++;
     sp = strchr(p, ' ');
@@ -872,8 +1203,35 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
         ops[0] = '\0';
     }
     split_ops(ops, o1, sizeof o1, o2, sizeof o2, o3, sizeof o3);
+    o4[0] = '\0';
+    {
+        /* Check for 4th operand (e.g. csel/madd/msub or post-index stp/ldp) */
+        const char *q = ops;
+        int depth = 0, commas = 0;
+        while (*q && *q != ';') {
+            if (*q == '[') depth++;
+            else if (*q == ']' && depth > 0) depth--;
+            else if (*q == ',' && depth == 0 && ++commas == 3) {
+                snprintf(o4, sizeof o4, "%s", q + 1);
+                trim_ws(o4);
+                break;
+            }
+            q++;
+        }
+    }
 
-    if (!strcmp(mn, "nop") || !strcmp(mn, "hint")) { c->pc = next_pc; return true; }
+    if (!strcmp(mn, "nop") || !strcmp(mn, "hint") || !strcmp(mn, "bti") ||
+        !strcmp(mn, "paciasp") || !strcmp(mn, "pacibsp") || !strcmp(mn, "autiasp") || !strcmp(mn, "autibsp")) {
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "mrs") && (strstr(ops, "pmccntr") || strstr(ops, "cntvct"))) {
+        tr->hit_antidebug = true;
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0) arm_set_reg(c, r1, w1, 0x12345678ULL);
+        c->pc = next_pc;
+        return true;
+    }
     if (!strcmp(mn, "svc")) {
         handle_api_or_syscall(c, c->pc, 0, true, tr);
         c->pc = next_pc;
@@ -893,36 +1251,122 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
     }
     if (!strcmp(mn, "mov") || !strcmp(mn, "movz")) {
         r1 = parse_arm_reg(o1, &w1);
-        if (r1 >= 0 && arm_read_val(c, o2, &v1)) arm_set_reg(c, r1, w1, v1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1)) {
+            if (o3[0] && !strncmp(o3, "lsl", 3)) {
+                uint64_t sh = 0;
+                if (parse_imm(o3 + 3, &sh)) v1 <<= (sh & 63u);
+            }
+            arm_set_reg(c, r1, w1, v1);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "movn")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1)) arm_set_reg(c, r1, w1, ~v1);
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "movk")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1)) {
+            uint64_t sh = 0;
+            if (o3[0] && !strncmp(o3, "lsl", 3)) parse_imm(o3 + 3, &sh);
+            sh &= 48u;
+            res = (arm_get_reg(c, r1, w1) & ~(0xffffULL << sh)) | ((v1 & 0xffffULL) << sh);
+            arm_set_reg(c, r1, w1, res);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "neg") || !strcmp(mn, "mvn") || !strcmp(mn, "uxtb") || !strcmp(mn, "uxth") || !strcmp(mn, "sxtw")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1)) {
+            if (!strcmp(mn, "neg")) res = 0ULL - v1;
+            else if (!strcmp(mn, "mvn")) res = ~v1;
+            else if (!strcmp(mn, "uxtb")) res = v1 & 0xffu;
+            else if (!strcmp(mn, "uxth")) res = v1 & 0xffffu;
+            else res = (uint64_t)(int64_t)(int32_t)v1;
+            arm_set_reg(c, r1, w1, res);
+        }
         c->pc = next_pc;
         return true;
     }
     if (!strcmp(mn, "adr") || !strcmp(mn, "adrp")) {
         r1 = parse_arm_reg(o1, &w1);
-        if (r1 >= 0 && parse_imm(o2, &v1)) arm_set_reg(c, r1, 8, v1);
-        c->pc = next_pc;
-        return true;
-    }
-    if (!strcmp(mn, "add") || !strcmp(mn, "sub") || !strcmp(mn, "adds") || !strcmp(mn, "subs") ||
-        !strcmp(mn, "eor") || !strcmp(mn, "and") || !strcmp(mn, "orr") ||
-        !strcmp(mn, "lsl") || !strcmp(mn, "lsr") || !strcmp(mn, "asr")) {
-        r1 = parse_arm_reg(o1, &w1);
-        if (r1 >= 0 && arm_read_val(c, o2, &v1) && arm_read_val(c, o3, &v2)) {
-            if (!strncmp(mn, "add", 3)) res = v1 + v2;
-            else if (!strncmp(mn, "sub", 3)) { res = v1 - v2; c->cf = (v1 >= v2); }
-            else if (!strcmp(mn, "eor")) res = v1 ^ v2;
-            else if (!strcmp(mn, "and")) res = v1 & v2;
-            else if (!strcmp(mn, "orr")) res = v1 | v2;
-            else if (!strcmp(mn, "lsl")) res = v1 << (v2 & 63u);
-            else if (!strcmp(mn, "lsr")) res = v1 >> (v2 & 63u);
-            else res = (uint64_t)((int64_t)v1 >> (v2 & 63u));
-            arm_set_reg(c, r1, w1, res);
-            if (!strcmp(mn, "adds") || !strcmp(mn, "subs")) update_flags(c, res, w1);
+        if (r1 >= 0) {
+            if (ins->has_target) arm_set_reg(c, r1, 8, ins->target);
+            else if (parse_imm(o2, &v1)) arm_set_reg(c, r1, 8, v1);
         }
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "cmp") || !strcmp(mn, "tst")) {
+    if (!strcmp(mn, "add") || !strcmp(mn, "sub") || !strcmp(mn, "adds") || !strcmp(mn, "subs") ||
+        !strcmp(mn, "eor") || !strcmp(mn, "and") || !strcmp(mn, "ands") || !strcmp(mn, "orr") ||
+        !strcmp(mn, "lsl") || !strcmp(mn, "lsr") || !strcmp(mn, "asr") ||
+        !strcmp(mn, "mul") || !strcmp(mn, "udiv") || !strcmp(mn, "sdiv")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1) && arm_read_val(c, o3, &v2)) {
+            if (!strncmp(mn, "add", 3)) {
+                res = v1 + v2;
+                if (!strcmp(mn, "adds")) {
+                    c->cf = (res < v1);
+                    c->of = (((~(v1 ^ v2)) & (v1 ^ res)) >> (w1 * 8 - 1)) & 1u;
+                    update_flags(c, res, w1);
+                }
+            } else if (!strncmp(mn, "sub", 3)) {
+                res = v1 - v2;
+                if (!strcmp(mn, "subs")) {
+                    c->cf = (v1 >= v2);
+                    c->of = (((v1 ^ v2) & (v1 ^ res)) >> (w1 * 8 - 1)) & 1u;
+                    update_flags(c, res, w1);
+                }
+            } else if (!strcmp(mn, "eor")) res = v1 ^ v2;
+            else if (!strncmp(mn, "and", 3)) {
+                res = v1 & v2;
+                if (!strcmp(mn, "ands")) { c->cf = c->of = false; update_flags(c, res, w1); }
+            } else if (!strcmp(mn, "orr")) res = v1 | v2;
+            else if (!strcmp(mn, "lsl")) res = v1 << (v2 & 63u);
+            else if (!strcmp(mn, "lsr")) res = v1 >> (v2 & 63u);
+            else if (!strcmp(mn, "asr")) res = (uint64_t)((int64_t)v1 >> (v2 & 63u));
+            else if (!strcmp(mn, "mul")) res = v1 * v2;
+            else if (!strcmp(mn, "udiv")) res = v2 ? (v1 / v2) : 0;
+            else res = (v2 && !((int64_t)v1 == INT64_MIN && (int64_t)v2 == -1)) ? (uint64_t)((int64_t)v1 / (int64_t)v2) : 0;
+            arm_set_reg(c, r1, w1, res);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "madd") || !strcmp(mn, "msub")) {
+        uint64_t v3 = 0;
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1) && arm_read_val(c, o3, &v2) && arm_read_val(c, o4, &v3)) {
+            res = !strcmp(mn, "madd") ? (v3 + v1 * v2) : (v3 - v1 * v2);
+            arm_set_reg(c, r1, w1, res);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "csel") || !strcmp(mn, "csinc") || !strcmp(mn, "csinv")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0 && arm_read_val(c, o2, &v1) && arm_read_val(c, o3, &v2)) {
+            bool cond = eval_arm_cc(c, o4);
+            if (cond) res = v1;
+            else if (!strcmp(mn, "csinc")) res = v2 + 1;
+            else if (!strcmp(mn, "csinv")) res = ~v2;
+            else res = v2;
+            arm_set_reg(c, r1, w1, res);
+        }
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "cset")) {
+        r1 = parse_arm_reg(o1, &w1);
+        if (r1 >= 0) arm_set_reg(c, r1, w1, eval_arm_cc(c, o2) ? 1u : 0u);
+        c->pc = next_pc;
+        return true;
+    }
+    if (!strcmp(mn, "cmp") || !strcmp(mn, "cmn") || !strcmp(mn, "tst")) {
         int dw = 8;
         parse_arm_reg(o1, &dw);
         if (arm_read_val(c, o1, &v1) && arm_read_val(c, o2, &v2)) {
@@ -931,6 +1375,11 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
                 c->cf = (v1 >= v2);
                 c->of = (((v1 ^ v2) & (v1 ^ res)) >> (dw * 8 - 1)) & 1u;
                 update_flags(c, res, dw);
+            } else if (!strcmp(mn, "cmn")) {
+                res = v1 + v2;
+                c->cf = (res < v1);
+                c->of = (((~(v1 ^ v2)) & (v1 ^ res)) >> (dw * 8 - 1)) & 1u;
+                update_flags(c, res, dw);
             } else {
                 update_flags(c, v1 & v2, dw);
             }
@@ -938,35 +1387,68 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "ldr") || !strcmp(mn, "ldrb") || !strcmp(mn, "ldrh")) {
+    if (!strcmp(mn, "ldr") || !strcmp(mn, "ldrb") || !strcmp(mn, "ldrh") ||
+        !strcmp(mn, "ldur") || !strcmp(mn, "ldurb") || !strcmp(mn, "ldurh") ||
+        !strcmp(mn, "ldrsw") || !strcmp(mn, "ldrsb") || !strcmp(mn, "ldrsh")) {
         r1 = parse_arm_reg(o1, &w1);
-        if (r1 >= 0 && eval_arm_mem(c, o2, &addr)) {
-            int bw = !strcmp(mn, "ldrb") ? 1 : !strcmp(mn, "ldrh") ? 2 : w1;
-            arm_set_reg(c, r1, w1, mem_rd(c, addr, bw));
+        if (r1 >= 0) {
+            if (!strchr(o2, '[') && ins->has_target) {
+                /* PC-relative literal load */
+                arm_set_reg(c, r1, w1, mem_rd(c, ins->target, w1));
+            } else {
+                char memop[128];
+                if (o3[0] && strchr(o2, ']') && !strchr(o2, '!'))
+                    snprintf(memop, sizeof memop, "%s, %s", o2, o3);
+                else
+                    snprintf(memop, sizeof memop, "%s", o2);
+                if (eval_arm_mem_wb(c, memop, &addr, &wb_reg, &wb_val)) {
+                    int bw = (!strcmp(mn, "ldrb") || !strcmp(mn, "ldurb") || !strcmp(mn, "ldrsb")) ? 1
+                           : (!strcmp(mn, "ldrh") || !strcmp(mn, "ldurh") || !strcmp(mn, "ldrsh")) ? 2
+                           : !strcmp(mn, "ldrsw") ? 4 : w1;
+                    uint64_t val = mem_rd(c, addr, bw);
+                    if (!strcmp(mn, "ldrsb")) val = (uint64_t)(int64_t)(int8_t)val;
+                    else if (!strcmp(mn, "ldrsh")) val = (uint64_t)(int64_t)(int16_t)val;
+                    else if (!strcmp(mn, "ldrsw")) val = (uint64_t)(int64_t)(int32_t)val;
+                    arm_set_reg(c, r1, w1, val);
+                    if (wb_reg >= 0 && wb_reg != r1) arm_set_reg(c, wb_reg, 8, wb_val);
+                }
+            }
         }
         c->pc = next_pc;
         return true;
     }
-    if (!strcmp(mn, "str") || !strcmp(mn, "strb") || !strcmp(mn, "strh")) {
+    if (!strcmp(mn, "str") || !strcmp(mn, "strb") || !strcmp(mn, "strh") ||
+        !strcmp(mn, "stur") || !strcmp(mn, "sturb") || !strcmp(mn, "sturh")) {
+        char memop[128];
+        if (o3[0] && strchr(o2, ']') && !strchr(o2, '!'))
+            snprintf(memop, sizeof memop, "%s, %s", o2, o3);
+        else
+            snprintf(memop, sizeof memop, "%s", o2);
         r1 = parse_arm_reg(o1, &w1);
-        if (r1 >= 0 && eval_arm_mem(c, o2, &addr)) {
-            int bw = !strcmp(mn, "strb") ? 1 : !strcmp(mn, "strh") ? 2 : w1;
+        if (r1 >= 0 && eval_arm_mem_wb(c, memop, &addr, &wb_reg, &wb_val)) {
+            int bw = (!strcmp(mn, "strb") || !strcmp(mn, "sturb")) ? 1
+                   : (!strcmp(mn, "strh") || !strcmp(mn, "sturh")) ? 2 : w1;
             mem_wr(c, addr, arm_get_reg(c, r1, w1), bw, tr);
+            if (wb_reg >= 0) arm_set_reg(c, wb_reg, 8, wb_val);
         }
         c->pc = next_pc;
         return true;
     }
     if (!strcmp(mn, "stp") || !strcmp(mn, "ldp")) {
         int r2, w2 = 8;
+        char memop[96];
         r1 = parse_arm_reg(o1, &w1);
         r2 = parse_arm_reg(o2, &w2);
-        if (r1 >= 0 && r2 >= 0 && eval_arm_mem(c, o3, &addr)) {
+        snprintf(memop, sizeof memop, "%s%s%s", o3, o4[0] ? ", " : "", o4);
+        if (r1 >= 0 && r2 >= 0 && eval_arm_mem_wb(c, memop, &addr, &wb_reg, &wb_val)) {
             if (!strcmp(mn, "stp")) {
                 mem_wr(c, addr, arm_get_reg(c, r1, w1), w1, tr);
                 mem_wr(c, addr + (uint64_t)w1, arm_get_reg(c, r2, w2), w2, tr);
+                if (wb_reg >= 0) arm_set_reg(c, wb_reg, 8, wb_val);
             } else {
                 arm_set_reg(c, r1, w1, mem_rd(c, addr, w1));
                 arm_set_reg(c, r2, w2, mem_rd(c, addr + (uint64_t)w1, w2));
+                if (wb_reg >= 0 && wb_reg != r1 && wb_reg != r2) arm_set_reg(c, wb_reg, 8, wb_val);
             }
         }
         c->pc = next_pc;
@@ -982,7 +1464,7 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
             tr->indirects[tr->nindirects].is_call = true;
             tr->nindirects++;
         }
-        if (!tgt || handle_api_or_syscall(c, c->pc, tgt, false, tr) || *call_depth >= 3) {
+        if (!tgt || handle_api_or_syscall(c, c->pc, tgt, false, tr) || *call_depth >= 4) {
             c->pc = next_pc;
             return true;
         }
@@ -1013,20 +1495,17 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
             return true;
         }
     }
+    if ((!strcmp(mn, "tbz") || !strcmp(mn, "tbnz")) && ins->has_target) {
+        uint64_t bit = 0;
+        if (arm_read_val(c, o1, &v1) && parse_imm(o2, &bit) && bit < 64) {
+            bool set = ((v1 >> bit) & 1u) != 0;
+            bool take = !strcmp(mn, "tbz") ? !set : set;
+            c->pc = take ? ins->target : next_pc;
+            return true;
+        }
+    }
     if (!strncmp(mn, "b.", 2) && ins->has_target) {
-        const char *cc = mn + 2;
-        bool take = false;
-        if (!strcmp(cc, "eq")) take = c->zf;
-        else if (!strcmp(cc, "ne")) take = !c->zf;
-        else if (!strcmp(cc, "lt")) take = (c->sf != c->of);
-        else if (!strcmp(cc, "ge")) take = (c->sf == c->of);
-        else if (!strcmp(cc, "le")) take = c->zf || (c->sf != c->of);
-        else if (!strcmp(cc, "gt")) take = !c->zf && (c->sf == c->of);
-        else if (!strcmp(cc, "lo") || !strcmp(cc, "cc")) take = !c->cf;
-        else if (!strcmp(cc, "hs") || !strcmp(cc, "cs")) take = c->cf;
-        else if (!strcmp(cc, "hi")) take = c->cf && !c->zf;
-        else if (!strcmp(cc, "ls")) take = !c->cf || c->zf;
-        c->pc = take ? ins->target : next_pc;
+        c->pc = eval_arm_cc(c, mn + 2) ? ins->target : next_pc;
         return true;
     }
 
@@ -1034,14 +1513,26 @@ static bool step_arm64(EmuCpu *c, const Insn *ins, EmuTrace *tr, int *call_depth
     return true;
 }
 
-/* ---------------- Public Entry Point ---------------- */
-bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
-             const uint64_t *initial_args,
-             EmuResolveFn resolve_fn, void *resolve_ctx,
-             EmuTrace *out) {
+/* ---------------- Public Entry Points ---------------- */
+static void track_pc(EmuCpu *c, uint64_t pc) {
+    int i;
+    for (i = 0; i < c->nseen_pcs; i++) if (c->seen_pcs[i] == pc) return;
+    if (c->nseen_pcs < 512) c->seen_pcs[c->nseen_pcs++] = pc;
+}
+
+bool emu_run_ex(const BinaryFile *bin, uint64_t start_va, int max_steps,
+                const uint64_t *initial_args,
+                const uint8_t *seed_buf, size_t seed_len,
+                uint64_t *out_seed_va,
+                EmuResolveFn resolve_fn, void *resolve_ctx,
+                EmuTrace *out) {
     EmuCpu *c;
     int step, call_depth = 0;
     size_t off = 0;
+    uint64_t prev_pc = 0;
+    int stall_hits = 0, last_nov = 0;
+    uint32_t last_dirty = 0;
+    if (out_seed_va) *out_seed_va = 0;
     if (!bin || !bin->data || !out || !start_va) return false;
     memset(out, 0, sizeof *out);
     out->start_va = start_va;
@@ -1062,7 +1553,26 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
     c->resolve_fn = resolve_fn;
     c->resolve_ctx = resolve_ctx;
     c->is_arm64 = (bin->arch == ARCH_ARM64);
+    c->is_x86_32 = (bin->arch == ARCH_X86);
     c->pc = start_va;
+
+    /* Optional concrete input buffer placed on the isolated virtual heap. */
+    if (seed_buf && seed_len > 0) {
+        size_t sl = seed_len < 1024 ? seed_len : 1024;
+        uint64_t ptr = heap_alloc(c, sl + 1);
+        if (ptr) {
+            size_t k;
+            for (k = 0; k < sl; k++) mem_wr8(c, ptr + k, seed_buf[k], out);
+            mem_wr8(c, ptr + sl, 0, out);
+            if (out_seed_va) *out_seed_va = ptr;
+            if (!initial_args) {
+                if (c->is_arm64) c->areg[0] = ptr;
+                else if (c->is_x86_32) mem_wr(c, EMU_STACK_BASE + EMU_STACK_SIZE - 0x3fc, ptr, 4, out);
+                else if (bin->format == BIN_PE32 || bin->format == BIN_PE64) c->xreg[1] = ptr;
+                else c->xreg[7] = ptr;
+            }
+        }
+    }
 
     if (c->is_arm64) {
         c->areg[31] = EMU_STACK_BASE + EMU_STACK_SIZE - 0x400; /* sp */
@@ -1071,6 +1581,17 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
         if (initial_args) {
             c->areg[0] = initial_args[0]; c->areg[1] = initial_args[1];
             c->areg[2] = initial_args[2]; c->areg[3] = initial_args[3];
+        }
+    } else if (c->is_x86_32) {
+        uint64_t sp = EMU_STACK_BASE + EMU_STACK_SIZE - 0x400;
+        c->xreg[4] = sp;
+        c->xreg[5] = sp;
+        mem_wr(c, sp, EMU_SENTINEL_RET, 4, out);
+        if (initial_args) {
+            mem_wr(c, sp + 4, initial_args[0], 4, out);
+            mem_wr(c, sp + 8, initial_args[1], 4, out);
+            mem_wr(c, sp + 12, initial_args[2], 4, out);
+            mem_wr(c, sp + 16, initial_args[3], 4, out);
         }
     } else {
         uint64_t sp = EMU_STACK_BASE + EMU_STACK_SIZE - 0x400;
@@ -1089,6 +1610,8 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
     }
 
     snprintf(out->stop_reason, sizeof out->stop_reason, "step budget reached (%d)", max_steps);
+    last_nov = c->nov;
+    last_dirty = c->dirty_writes;
     for (step = 0; step < max_steps; step++) {
         Insn ins;
         size_t coff = 0;
@@ -1100,6 +1623,19 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
             snprintf(out->stop_reason, sizeof out->stop_reason, "decode stop at 0x%llx", (unsigned long long)c->pc);
             break;
         }
+        track_pc(c, c->pc);
+        if (c->pc == prev_pc && c->nov == last_nov && c->dirty_writes == last_dirty) {
+            if (++stall_hits >= 16) {
+                snprintf(out->stop_reason, sizeof out->stop_reason, "stopped on stagnant loop @ 0x%llx", (unsigned long long)c->pc);
+                break;
+            }
+        } else {
+            stall_hits = 0;
+        }
+        prev_pc = c->pc;
+        last_nov = c->nov;
+        last_dirty = c->dirty_writes;
+
         out->steps_executed++;
         if (c->is_arm64) {
             if (!step_arm64(c, &ins, out, &call_depth)) break;
@@ -1108,13 +1644,22 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
         }
     }
     out->final_pc = c->pc;
-    if (!out->ret_val) out->ret_val = c->is_arm64 ? c->areg[0] : c->xreg[0];
+    out->unique_pcs = c->nseen_pcs;
+    if (!out->ret_val) out->ret_val = c->is_arm64 ? c->areg[0] : (c->is_x86_32 ? (c->xreg[0] & 0xffffffffu) : c->xreg[0]);
 
-    /* Harvest runtime-created strings & decrypted memory buffers */
+    /* Harvest runtime-created strings & decrypted memory buffers + unpack diffs */
     harvest_overlay(c, out);
     harvest_region(out, EMU_STACK_BASE, c->stack, c->stack_dirty, EMU_STACK_SIZE);
     harvest_region(out, EMU_HEAP_BASE, c->heap, c->heap_dirty, EMU_HEAP_SIZE);
 
     free(c);
     return true;
+}
+
+bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
+             const uint64_t *initial_args,
+             EmuResolveFn resolve_fn, void *resolve_ctx,
+             EmuTrace *out) {
+    return emu_run_ex(bin, start_va, max_steps, initial_args, NULL, 0, NULL,
+                      resolve_fn, resolve_ctx, out);
 }

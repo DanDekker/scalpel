@@ -18,10 +18,17 @@
 #define EMU_MAX_CALLS      48
 #define EMU_MAX_BUFS       24
 #define EMU_MAX_INDIRECTS  24
+#define EMU_MAX_PATCHES    256
 #define EMU_STACK_BASE     0x7fff0000ULL
 #define EMU_STACK_SIZE     0x8000U
 #define EMU_HEAP_BASE      0x60000000ULL
 #define EMU_HEAP_SIZE      0x4000U
+
+typedef struct {
+    uint64_t va;
+    uint8_t  orig;
+    uint8_t  val;
+} EmuPatch;
 
 typedef struct {
     uint64_t call_va;
@@ -52,6 +59,7 @@ typedef struct {
     uint64_t        final_pc;
     uint64_t        ret_val;
     int             steps_executed;
+    int             unique_pcs;
     bool            hit_syscall;
     bool            hit_antidebug;
     bool            self_modified;
@@ -63,6 +71,8 @@ typedef struct {
     int             nbufs;
     EmuIndirectEdge indirects[EMU_MAX_INDIRECTS];
     int             nindirects;
+    EmuPatch        patches[EMU_MAX_PATCHES]; /* sorted image-memory diffs (VA, orig, val) */
+    int             npatches;
 } EmuTrace;
 
 /* Optional symbol resolver callback so emulated calls resolve custom renames too. */
@@ -75,5 +85,15 @@ bool emu_run(const BinaryFile *bin, uint64_t start_va, int max_steps,
              const uint64_t *initial_args,
              EmuResolveFn resolve_fn, void *resolve_ctx,
              EmuTrace *out);
+
+/* Extended emulation allowing an optional pre-seeded buffer placed on the virtual
+   heap (e.g. a concrete password/input passed via arg0). If `seed_buf` is non-NULL
+   and `seed_len > 0`, allocates it on virtual heap and returns its VA in `*out_seed_va`. */
+bool emu_run_ex(const BinaryFile *bin, uint64_t start_va, int max_steps,
+                const uint64_t *initial_args,
+                const uint8_t *seed_buf, size_t seed_len,
+                uint64_t *out_seed_va,
+                EmuResolveFn resolve_fn, void *resolve_ctx,
+                EmuTrace *out);
 
 #endif
