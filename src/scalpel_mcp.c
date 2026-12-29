@@ -10,7 +10,7 @@
 #include <string.h>
 
 #define MCP_SERVER_NAME    "scalpel"
-#define MCP_SERVER_VERSION "2.0.0"
+#define MCP_SERVER_VERSION "2.2.0"
 #define MCP_PROTO_VERSION  "2025-03-26"
 
 /* ---------------- JSON-RPC envelope helpers ---------------- */
@@ -255,6 +255,25 @@ static void emit_triage(const ScalpelState *sc, JsonBuf *p) {
     jb_obj_open(p);
     jb_kv_bool(p, "nx", tr.has_nx);
     jb_kv_bool(p, "pie_aslr", tr.has_pie);
+    jb_kv_bool(p, "canary", tr.has_canary);
+    jb_kv_bool(p, "relro", tr.has_relro);
+    jb_kv_bool(p, "full_relro", tr.has_full_relro);
+    jb_kv_bool(p, "fortify", tr.has_fortify);
+    jb_kv_bool(p, "cet", tr.has_cet);
+    jb_kv_bool(p, "cfg", tr.has_cfg);
+    jb_kv_bool(p, "elf_exec_stack", tr.elf_exec_stack);
+    jb_kv_bool(p, "entry_anomaly", tr.entry_anomaly);
+    jb_kv_i64(p, "init_sections", tr.init_count);
+    if (tr.pe_timestamp) jb_kv_hex64(p, "pe_timestamp", tr.pe_timestamp);
+    if (tr.pe_dll_chars) jb_kv_hex64(p, "pe_dll_chars", tr.pe_dll_chars);
+    if (tr.overlay_size > 0) {
+        jb_kv_u64(p, "overlay_off", tr.overlay_off);
+        jb_kv_u64(p, "overlay_size", tr.overlay_size);
+        jb_kv_dbl(p, "overlay_entropy", tr.overlay_entropy);
+    }
+    if (tr.compiler_hint[0]) jb_kv_str(p, "compiler_hint", tr.compiler_hint);
+    if (tr.import_hash[0]) jb_kv_str(p, "import_hash", tr.import_hash);
+    if (tr.packer_hint[0]) jb_kv_str(p, "packer_hint", tr.packer_hint);
     jb_kv_bool(p, "stripped", tr.is_stripped);
     jb_kv_bool(p, "signed", tr.is_signed);
     jb_kv_bool(p, "likely_packed", tr.likely_packed);
@@ -474,10 +493,34 @@ static const ToolSpec TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"bundle\":{\"type\":\"object\"},\"peer_name\":{\"type\":\"string\"},\"force_binary\":{\"type\":\"boolean\"}}}" },
     { "gui_control", "Inspect live GUI state ('status') or drive the running Scalpel GUI ('goto','page','toast','select','toggle_entropy','toggle_console','toggle_patch','theme').",
       "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"goto\",\"page\",\"toast\",\"select\",\"toggle_entropy\",\"toggle_console\",\"toggle_patch\",\"theme\"]},\"va\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"},\"page\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"author\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
-    { "emu_run_function", "Run the sandboxed first-party x86-64/ARM64 dynamic micro-emulator at a function VA (or symbol) to capture API/syscall traces, runtime-decrypted strings/buffers, indirect targets, and self-modifying code without executing on the host OS.",
-      "{\"type\":\"object\",\"properties\":{\"va\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"},\"arg0\":{\"type\":\"string\"},\"arg1\":{\"type\":\"string\"},\"arg2\":{\"type\":\"string\"},\"arg3\":{\"type\":\"string\"}}}" },
-    { "swarm_run", "Run or inspect the built-in 6-agent autonomous RE swarm (Scout, Hunter [keys/crypto/locks/IOCs/carving], Deobf, Reverser, Emulator, Auditor) and return structured discovery counts & summary.",
-      "{\"type\":\"object\",\"properties\":{\"restart\":{\"type\":\"boolean\"},\"run_to_completion\":{\"type\":\"boolean\"}}}" }
+    { "emu_run_function", "Run the sandboxed first-party x86-64/ARM64 dynamic micro-emulator at a function VA (or symbol) with optional concrete seed_text/args to capture API/syscall traces, runtime-decrypted strings/buffers, indirect targets, unpack byte diffs, and coverage.",
+      "{\"type\":\"object\",\"properties\":{\"va\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"},\"seed_text\":{\"type\":\"string\"},\"arg0\":{\"type\":\"string\"},\"arg1\":{\"type\":\"string\"},\"arg2\":{\"type\":\"string\"},\"arg3\":{\"type\":\"string\"}}}" },
+    { "swarm_run", "Run or inspect the built-in 8-phase autonomous RE swarm (Scout, Hunter [keys/B64/crypto/locks/IOCs/carving/xref-link], Deobf, Correlator, Reverser, Emulator, Synthesizer, Auditor) and return structured discovery counts, chains & summary.",
+      "{\"type\":\"object\",\"properties\":{\"restart\":{\"type\":\"boolean\"},\"run_to_completion\":{\"type\":\"boolean\"}}}" },
+    { "find_call_paths", "Find shortest call/tail-jump path from a starting function/VA (defaults to binary entry) to any target VA or symbol using BFS.",
+      "{\"type\":\"object\",\"properties\":{\"from_va\":{\"type\":\"string\"},\"from_symbol\":{\"type\":\"string\"},\"to_va\":{\"type\":\"string\"},\"to_symbol\":{\"type\":\"string\"},\"max_depth\":{\"type\":\"integer\"}}}" },
+    { "analyze_secrets_and_iocs", "On-demand deep scan for hardcoded keys, cloud tokens, JWTs, credentials, URLs, IPs, webhooks, named pipes, persistence paths, emails, wallets, and Base64-obfuscated secrets with xref-linked referencing functions.",
+      "{\"type\":\"object\",\"properties\":{\"include_deobf\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}" },
+    { "decode_data", "Decode Base64/Base64URL, hex, URL percent-encoding, single/multi-byte XOR, or ADD/SUB shifted data from binary bytes (va/offset + length) or literal text, and classify decoded secrets/IOCs automatically.",
+      "{\"type\":\"object\",\"properties\":{\"encoding\":{\"type\":\"string\",\"enum\":[\"base64\",\"hex\",\"url\",\"xor\",\"add\"]},\"data\":{\"type\":\"string\"},\"va\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"length\":{\"type\":\"integer\"},\"key_hex\":{\"type\":\"string\"}},\"required\":[\"encoding\"]}" },
+    { "find_vuln_sinks", "Scan all discovered functions for unsafe buffer sinks, command execution, injection/memory APIs, and auth/license comparison gates, with shortest entry-point reachability call paths.",
+      "{\"type\":\"object\",\"properties\":{\"reachable_only\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}" },
+    { "get_workflow_report", "Return a synthesized executive RE workflow report: runtime fingerprint, risk score, extended mitigations, attack/behavior chains, verified findings, top targets, and prioritized next analysis steps.",
+      "{\"type\":\"object\",\"properties\":{\"run_swarm_if_idle\":{\"type\":\"boolean\"}}}" },
+    { "emu_unpack_diff", "Emulate a decoder/unpacker stub in the sandbox and return exact image-memory byte patches (va, off, orig, val). Optionally fork a Chronicle branch and apply those patches safely without altering main.",
+      "{\"type\":\"object\",\"properties\":{\"va\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"},\"seed_text\":{\"type\":\"string\"},\"apply_on_branch\":{\"type\":\"string\"}}}" },
+    { "inspect_function_deep", "One-shot deep function dossier: intelligence profile, callers, callees, strings, inline comments, deobf hits, findings, entry call path, structured C pseudocode, and optional sandbox emulation trace.",
+      "{\"type\":\"object\",\"properties\":{\"va\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"emulate\":{\"type\":\"boolean\"},\"seed_text\":{\"type\":\"string\"}}}" },
+    { "find_magic_constants", "Scan code and data (LE+BE) for well-known crypto, hash, VM, protocol, and debug magic constants (TEA, SHA-1/256, MD5, FNV-1a, CRC32, ChaCha20, Murmur3, xxHash, VMXh) with enclosing function VAs.",
+      "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}" },
+    { "diff_binary_regions", "Byte-by-byte comparison of two binary VA/offset regions (length bytes) with diff offsets, Shannon entropy, XOR-key recovery hint, and printable previews.",
+      "{\"type\":\"object\",\"properties\":{\"va_a\":{\"type\":\"string\"},\"off_a\":{\"type\":\"integer\"},\"va_b\":{\"type\":\"string\"},\"off_b\":{\"type\":\"integer\"},\"length\":{\"type\":\"integer\"}},\"required\":[\"length\"]}" },
+    { "trace_data_xrefs_recursive", "Recursively trace a string, key, config blob, or global VA through incoming data xrefs and transitive caller functions up to max_depth hops.",
+      "{\"type\":\"object\",\"properties\":{\"va\":{\"type\":\"string\"},\"span\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"va\"]}" },
+    { "batch_annotate", "Apply multiple renames, comments, prototypes, and/or findings atomically in one call (respecting locks) with optional Chronicle commit.",
+      "{\"type\":\"object\",\"properties\":{\"author\":{\"type\":\"string\"},\"commit_message\":{\"type\":\"string\"},\"renames\":{\"type\":\"array\"},\"comments\":{\"type\":\"array\"},\"protos\":{\"type\":\"array\"},\"findings\":{\"type\":\"array\"}}}" },
+    { "auto_analyze_overlay", "Inspect trailing appended overlay bytes past the last mapped binary section: offset, size, Shannon entropy, embedded magic signatures, and hex/ASCII preview.",
+      "{\"type\":\"object\",\"properties\":{}}" }
 };
 
 /* ---------------- tool dispatcher ---------------- */
@@ -951,7 +994,10 @@ static void handle_tool_call(ScalpelState *sc, const JsonVal *id, const JsonVal 
                 jb_kv_hex64(&p, "va", s->va);
                 jb_kv_i64(&p, "len", s->len);
                 jb_kv_u64(&p, "key", s->key);
-                jb_kv_str(&p, "kind", s->kind == DEOBF_STR_STUB ? "xor_stub" : s->kind == DEOBF_STR_STACK ? "stack" : "xor_run");
+                jb_kv_str(&p, "kind", s->kind == DEOBF_STR_STUB ? "xor_stub"
+                                    : s->kind == DEOBF_STR_STACK ? "stack"
+                                    : s->kind == DEOBF_STR_XOR_MULTI ? "xor_multi"
+                                    : s->kind == DEOBF_STR_ADD ? "add_sub" : "xor_run");
                 jb_kv_str(&p, "text", s->text);
                 jb_obj_close(&p);
             }
@@ -1747,9 +1793,10 @@ static void handle_tool_call(ScalpelState *sc, const JsonVal *id, const JsonVal 
             mutated = true;
         }
     } else if (!strcmp(name, "emu_run_function")) {
-        uint64_t va = 0;
+        uint64_t va = 0, seed_va = 0;
         size_t off = 0;
-        int max_steps = (int)json_get_i64(args, "max_steps", 256);
+        int max_steps = (int)json_get_i64(args, "max_steps", 512);
+        const char *seed_text = json_get_str(args, "seed_text", "");
         uint64_t iargs[4] = {0, 0, 0, 0};
         bool has_args = false;
         EmuTrace tr;
@@ -1758,7 +1805,10 @@ static void handle_tool_call(ScalpelState *sc, const JsonVal *id, const JsonVal 
         if (json_get_addr(args, "arg1", &iargs[1])) has_args = true;
         if (json_get_addr(args, "arg2", &iargs[2])) has_args = true;
         if (json_get_addr(args, "arg3", &iargs[3])) has_args = true;
-        if (!va || !emu_run(&sc->bin, va, max_steps, has_args ? iargs : NULL, NULL, NULL, &tr)) {
+        if (!va || !emu_run_ex(&sc->bin, va, max_steps, has_args ? iargs : NULL,
+                               seed_text[0] ? (const uint8_t *)seed_text : NULL,
+                               seed_text[0] ? strlen(seed_text) : 0,
+                               &seed_va, NULL, NULL, &tr)) {
             is_err = true;
             jb_obj_open(&p);
             jb_kv_str(&p, "error", va ? tr.stop_reason : "target VA not mapped");
@@ -1768,7 +1818,10 @@ static void handle_tool_call(ScalpelState *sc, const JsonVal *id, const JsonVal 
             jb_kv_hex64(&p, "start_va", tr.start_va);
             jb_kv_hex64(&p, "final_pc", tr.final_pc);
             jb_kv_hex64(&p, "ret_val", tr.ret_val);
+            if (seed_va) jb_kv_hex64(&p, "seed_va", seed_va);
             jb_kv_i64(&p, "steps_executed", tr.steps_executed);
+            jb_kv_i64(&p, "unique_pcs", tr.unique_pcs);
+            jb_kv_i64(&p, "patch_count", tr.npatches);
             jb_kv_str(&p, "stop_reason", tr.stop_reason);
             jb_kv_bool(&p, "hit_syscall", tr.hit_syscall);
             jb_kv_bool(&p, "hit_antidebug", tr.hit_antidebug);
@@ -1817,22 +1870,678 @@ static void handle_tool_call(ScalpelState *sc, const JsonVal *id, const JsonVal 
         jb_obj_open(&p);
         jb_kv_str(&p, "phase", scalpel_swarm_phase_name(sc->swarm.phase));
         jb_kv_i64(&p, "steps_run", ran);
+        jb_kv_i64(&p, "overall_risk", sc->swarm.overall_risk);
         jb_kv_str(&p, "runtime_fingerprint", sc->swarm.runtime_fp);
         jb_kv_str(&p, "summary", sc->swarm.summary[0] ? sc->swarm.summary : sc->swarm.activity);
         jb_kv_i64(&p, "total_findings", sc->collab.nfindings);
+        jb_kv_i64(&p, "verified_findings", sc->swarm.verified_done);
+        jb_kv_i64(&p, "attack_chains", sc->swarm.chains_done);
         jb_kv_i64(&p, "keys_found", sc->swarm.keys_done);
         jb_kv_i64(&p, "crypto_found", sc->swarm.crypto_done);
         jb_kv_i64(&p, "locks_found", sc->swarm.locks_done);
         jb_kv_i64(&p, "iocs_found", sc->swarm.iocs_done);
+        jb_kv_i64(&p, "decoded_iocs", sc->swarm.decoded_iocs_done);
+        jb_kv_i64(&p, "b64_decoded", sc->swarm.b64_decoded_done);
         jb_kv_i64(&p, "embedded_payloads", sc->swarm.embedded_done);
         jb_kv_i64(&p, "vulns_found", sc->swarm.vulns_done);
+        jb_kv_i64(&p, "reachable_paths", sc->swarm.reachable_done);
         jb_kv_i64(&p, "dynamic_hits", sc->swarm.dynamic_done);
+        jb_kv_i64(&p, "magic_constants", sc->swarm.magic_done);
+        jb_kv_i64(&p, "fmt_vulns", sc->swarm.fmt_vulns_done);
+        jb_kv_i64(&p, "int_ovf_allocs", sc->swarm.int_ovf_done);
+        if (sc->swarm.overlay_size > 0) {
+            jb_kv_u64(&p, "overlay_off", sc->swarm.overlay_off);
+            jb_kv_u64(&p, "overlay_size", sc->swarm.overlay_size);
+        }
+        if (sc->swarm.import_hash[0]) jb_kv_str(&p, "import_hash", sc->swarm.import_hash);
         jb_kv_i64(&p, "functions_named", sc->swarm.renames_done);
         jb_kv_i64(&p, "comments_added", sc->swarm.comments_done);
+        jb_key(&p, "chains"); jb_arr_open(&p);
+        for (i = 0; i < sc->swarm.nchains; i++) {
+            jb_obj_open(&p);
+            jb_kv_str(&p, "name", sc->swarm.chains[i].name);
+            jb_kv_i64(&p, "severity", sc->swarm.chains[i].severity);
+            jb_kv_i64(&p, "confidence", sc->swarm.chains[i].confidence);
+            jb_kv_hex64(&p, "anchor_va", sc->swarm.chains[i].anchor_va);
+            jb_kv_str(&p, "evidence", sc->swarm.chains[i].evidence);
+            jb_obj_close(&p);
+        }
+        jb_arr_close(&p);
         jb_kv_str(&p, "chronicle_head", sc->collab.chron.head_commit);
         jb_obj_close(&p);
         if (ran > 0) mutated = true;
-    } else {
+    } else if (!strcmp(name, "find_call_paths")) {
+        uint64_t from_va = 0, to_va = 0, path[16];
+        size_t off = 0;
+        int max_d = (int)json_get_i64(args, "max_depth", 8);
+        int npath;
+        if (!parse_target_addr(sc, args, "from_va", NULL, "from_symbol", &from_va, &off))
+            from_va = sc->bin.entry;
+        if (!parse_target_addr(sc, args, "to_va", NULL, "to_symbol", &to_va, &off)) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "target to_va or to_symbol not found"); jb_obj_close(&p);
+        } else {
+            char pstr[256];
+            npath = analysis_find_call_path(sc->xref_edges, sc->nxref_edges,
+                                            sc->funcs, sc->nfuncs,
+                                            from_va, to_va, max_d, path, 16);
+            analysis_format_call_path(sc->funcs, sc->nfuncs, path, npath, pstr, sizeof pstr);
+            jb_obj_open(&p);
+            jb_kv_bool(&p, "reachable", npath > 0);
+            jb_kv_i64(&p, "hops", npath > 0 ? npath - 1 : -1);
+            jb_kv_hex64(&p, "from_va", from_va);
+            jb_kv_hex64(&p, "to_va", to_va);
+            jb_kv_str(&p, "path_text", pstr);
+            jb_key(&p, "path"); jb_arr_open(&p);
+            for (i = 0; i < npath; i++) {
+                const BinFunction *fn = scalpel_function_at(sc, path[i]);
+                jb_obj_open(&p);
+                jb_kv_hex64(&p, "va", path[i]);
+                jb_kv_str(&p, "name", fn ? fn->name : "");
+                jb_obj_close(&p);
+            }
+            jb_arr_close(&p);
+            jb_obj_close(&p);
+        }
+    } else if (!strcmp(name, "analyze_secrets_and_iocs")) {
+        bool inc_deobf = json_get_bool(args, "include_deobf", true);
+        int lim = (int)json_get_i64(args, "limit", 64);
+        int count = 0;
+        if (lim <= 0 || lim > 256) lim = 64;
+        if (inc_deobf && !sc->deobf_ran) scalpel_run_deobf(sc);
+        jb_obj_open(&p);
+        jb_key(&p, "hits"); jb_arr_open(&p);
+        for (i = 0; i < sc->nstrings && count < lim; i++) {
+            const BinString *bs = &sc->strings[i];
+            const char *cat = NULL, *kind = NULL;
+            int sev = 0;
+            bool is_key = false;
+            char dec[192];
+            bool is_b64 = false;
+            if (scalpel_classify_secret_ioc(bs->text, &cat, &sev, &kind, &is_key)) {
+                /* direct hit */
+            } else {
+                size_t sl = strlen(bs->text), k, pr = 0;
+                uint8_t raw[192];
+                size_t dn = (sl >= 12 && sl <= 180) ? deobf_decode_base64(bs->text, sl, raw, sizeof raw - 1) : 0;
+                if (dn >= 8) {
+                    for (k = 0; k < dn; k++) if (raw[k] >= 32 && raw[k] < 127) pr++;
+                    if (pr * 10 >= dn * 9) {
+                        raw[dn] = '\0';
+                        if (scalpel_classify_secret_ioc((const char *)raw, &cat, &sev, &kind, &is_key)) {
+                            snprintf(dec, sizeof dec, "%s", (const char *)raw);
+                            is_b64 = true;
+                        }
+                    }
+                }
+            }
+            if (cat) {
+                XrefEdge xto[4];
+                int nx = sc->nxref_edges > 0 ? analysis_xrefs_to(sc->xref_edges, sc->nxref_edges, bs->va, (uint64_t)bs->len, xto, 4) : 0;
+                jb_obj_open(&p);
+                jb_kv_str(&p, "source", is_b64 ? "base64" : "string");
+                jb_kv_str(&p, "category", cat);
+                jb_kv_str(&p, "kind", kind);
+                jb_kv_i64(&p, "severity", sev);
+                jb_kv_bool(&p, "is_key", is_key);
+                jb_kv_hex64(&p, "va", bs->va);
+                jb_kv_u64(&p, "off", (uint64_t)bs->off);
+                jb_kv_str(&p, "value", is_b64 ? dec : bs->text);
+                if (is_b64) jb_kv_str(&p, "encoded", bs->text);
+                if (nx > 0) {
+                    const BinFunction *rf = scalpel_function_at(sc, xto[0].from_va);
+                    jb_kv_hex64(&p, "ref_va", xto[0].from_va);
+                    if (rf) jb_kv_str(&p, "ref_func", rf->name);
+                }
+                jb_obj_close(&p);
+                count++;
+            }
+        }
+        if (inc_deobf) {
+            for (i = 0; i < sc->deobf.nstrs && count < lim; i++) {
+                const DecodedString *ds = &sc->deobf.strs[i];
+                const char *cat = NULL, *kind = NULL;
+                int sev = 0;
+                bool is_key = false;
+                if (scalpel_classify_secret_ioc(ds->text, &cat, &sev, &kind, &is_key)) {
+                    jb_obj_open(&p);
+                    jb_kv_str(&p, "source", "deobf");
+                    jb_kv_str(&p, "category", cat);
+                    jb_kv_str(&p, "kind", kind);
+                    jb_kv_i64(&p, "severity", sev >= 3 ? sev : 3);
+                    jb_kv_bool(&p, "is_key", is_key);
+                    jb_kv_hex64(&p, "va", ds->va);
+                    jb_kv_u64(&p, "off", (uint64_t)ds->off);
+                    jb_kv_str(&p, "value", ds->text);
+                    jb_obj_close(&p);
+                    count++;
+                }
+            }
+        }
+        jb_arr_close(&p);
+        jb_kv_i64(&p, "count", count);
+        jb_obj_close(&p);
+    } else if (!strcmp(name, "decode_data")) {
+        const char *enc = json_get_str(args, "encoding", "base64");
+        const char *lit = json_get_str(args, "data", "");
+        const char *khex = json_get_str(args, "key_hex", "");
+        uint8_t src[512], dst[512], key[64];
+        size_t slen = 0, dlen = 0, klen = 0;
+        if (lit[0]) {
+            slen = strlen(lit);
+            if (slen > sizeof src - 1) slen = sizeof src - 1;
+            memcpy(src, lit, slen);
+        } else {
+            uint64_t va = 0; size_t off = 0;
+            int len = (int)json_get_i64(args, "length", 64);
+            if (len <= 0) len = 64;
+            if (len > (int)sizeof src - 1) len = (int)sizeof src - 1;
+            if (parse_target_addr(sc, args, "va", "offset", NULL, &va, &off) && off < sc->bin.len) {
+                slen = sc->bin.len - off;
+                if (slen > (size_t)len) slen = (size_t)len;
+                memcpy(src, sc->bin.data + off, slen);
+            }
+        }
+        if (khex[0]) {
+            uint8_t mask[64];
+            int kn = analysis_parse_masked_hex(khex, key, mask, (int)sizeof key);
+            if (kn > 0) klen = (size_t)kn;
+        }
+        if (slen == 0) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "provide data or valid va/offset"); jb_obj_close(&p);
+        } else {
+            char ascii[513], hexout[1025];
+            size_t k;
+            const char *cat = NULL, *kind = NULL;
+            int sev = 0;
+            bool is_key = false;
+            if (!strcmp(enc, "base64")) {
+                dlen = deobf_decode_base64((const char *)src, slen, dst, sizeof dst - 1);
+            } else if (!strcmp(enc, "hex")) {
+                dlen = deobf_decode_hex((const char *)src, slen, dst, sizeof dst - 1);
+            } else if (!strcmp(enc, "url")) {
+                dlen = deobf_decode_url((const char *)src, slen, dst, sizeof dst - 1);
+            } else if (!strcmp(enc, "xor") && klen > 0) {
+                deobf_decode_xor(src, slen, key, klen, dst);
+                dlen = slen;
+            } else if (!strcmp(enc, "add") && klen > 0) {
+                deobf_decode_add(src, slen, key[0], dst);
+                dlen = slen;
+            } else {
+                is_err = true;
+                jb_obj_open(&p); jb_kv_str(&p, "error", "unsupported encoding or missing key_hex"); jb_obj_close(&p);
+            }
+            if (!is_err) {
+                for (k = 0; k < dlen && k < sizeof ascii - 1; k++)
+                    ascii[k] = (dst[k] >= 32 && dst[k] < 127) ? (char)dst[k] : '.';
+                ascii[dlen < sizeof ascii - 1 ? dlen : sizeof ascii - 1] = '\0';
+                for (k = 0; k < dlen && k * 2 + 2 < sizeof hexout; k++)
+                    snprintf(hexout + k * 2, 3, "%02x", dst[k]);
+                hexout[k * 2] = '\0';
+                scalpel_classify_secret_ioc(ascii, &cat, &sev, &kind, &is_key);
+                jb_obj_open(&p);
+                jb_kv_str(&p, "encoding", enc);
+                jb_kv_u64(&p, "decoded_len", (uint64_t)dlen);
+                jb_kv_str(&p, "ascii", ascii);
+                jb_kv_str(&p, "hex", hexout);
+                if (cat) {
+                    jb_kv_str(&p, "ioc_category", cat);
+                    jb_kv_str(&p, "ioc_kind", kind);
+                    jb_kv_i64(&p, "ioc_severity", sev);
+                }
+                jb_obj_close(&p);
+            }
+        }
+    } else if (!strcmp(name, "find_vuln_sinks")) {
+        bool reach_only = json_get_bool(args, "reachable_only", false);
+        int lim = (int)json_get_i64(args, "limit", 64);
+        int fi_i, count = 0;
+        IntelCtx ic;
+        if (lim <= 0 || lim > 256) lim = 64;
+        scalpel_intel_ctx(sc, &ic);
+        jb_obj_open(&p);
+        jb_key(&p, "sinks"); jb_arr_open(&p);
+        for (fi_i = 0; fi_i < sc->nfuncs && count < lim; fi_i++) {
+            const BinFunction *fn = &sc->funcs[fi_i];
+            XrefEdge edges[64];
+            int ne = analysis_xrefs_from(sc->xref_edges, sc->nxref_edges, fn->addr,
+                                         fn->size ? fn->size : 0x400, edges, 64), ei;
+            for (ei = 0; ei < ne && ei < 64 && count < lim; ei++) {
+                char cn[96], pstr[192];
+                uint64_t path[12];
+                const char *skind = NULL;
+                int npath = 0;
+                if (edges[ei].kind != XREF_CALL) continue;
+                intel_resolve_name(&ic, edges[ei].to_va, cn, sizeof cn);
+                if (ci_match(cn, "strcpy") || ci_match(cn, "strcat") || ci_match(cn, "sprintf") ||
+                    !strcmp(cn, "gets") || !strcmp(cn, "_gets"))
+                    skind = "unsafe_buffer";
+                else if (ci_match(cn, "system") || ci_match(cn, "popen") || ci_match(cn, "execve") ||
+                         ci_match(cn, "WinExec") || ci_match(cn, "ShellExecute"))
+                    skind = "command_exec";
+                else if (ci_match(cn, "VirtualAlloc") || ci_match(cn, "WriteProcessMemory") ||
+                         ci_match(cn, "CreateRemoteThread") || ci_match(cn, "mprotect") ||
+                         ci_match(cn, "NtMapViewOfSection") || ci_match(cn, "task_for_pid"))
+                    skind = "injection_memory";
+                if (!skind) continue;
+                pstr[0] = '\0';
+                if (sc->bin.entry) {
+                    npath = analysis_find_call_path(sc->xref_edges, sc->nxref_edges,
+                                                    sc->funcs, sc->nfuncs,
+                                                    sc->bin.entry, fn->addr, 8, path, 12);
+                    if (npath > 0) analysis_format_call_path(sc->funcs, sc->nfuncs, path, npath, pstr, sizeof pstr);
+                }
+                if (reach_only && npath <= 0) continue;
+                jb_obj_open(&p);
+                jb_kv_str(&p, "kind", skind);
+                jb_kv_str(&p, "api", cn);
+                jb_kv_hex64(&p, "call_va", edges[ei].from_va);
+                jb_kv_hex64(&p, "func_va", fn->addr);
+                jb_kv_str(&p, "func_name", fn->name);
+                jb_kv_bool(&p, "reachable", npath > 0);
+                if (pstr[0]) jb_kv_str(&p, "entry_path", pstr);
+                jb_obj_close(&p);
+                count++;
+            }
+        }
+        jb_arr_close(&p);
+        jb_kv_i64(&p, "count", count);
+        jb_obj_close(&p);
+    } else if (!strcmp(name, "get_workflow_report")) {
+        bool run_idle = json_get_bool(args, "run_swarm_if_idle", true);
+        if (run_idle && sc->swarm.phase != SWARM_DONE) {
+            scalpel_swarm_run_all(sc);
+            mutated = true;
+        }
+        jb_obj_open(&p);
+        jb_kv_str(&p, "phase", scalpel_swarm_phase_name(sc->swarm.phase));
+        jb_kv_str(&p, "runtime_fingerprint", sc->swarm.runtime_fp);
+        jb_kv_i64(&p, "overall_risk", sc->swarm.overall_risk);
+        jb_kv_str(&p, "summary", sc->swarm.summary[0] ? sc->swarm.summary : sc->swarm.activity);
+        jb_key(&p, "triage"); emit_triage(sc, &p);
+        jb_key(&p, "attack_chains"); jb_arr_open(&p);
+        for (i = 0; i < sc->swarm.nchains; i++) {
+            jb_obj_open(&p);
+            jb_kv_str(&p, "name", sc->swarm.chains[i].name);
+            jb_kv_i64(&p, "severity", sc->swarm.chains[i].severity);
+            jb_kv_i64(&p, "confidence", sc->swarm.chains[i].confidence);
+            jb_kv_hex64(&p, "anchor_va", sc->swarm.chains[i].anchor_va);
+            jb_kv_str(&p, "evidence", sc->swarm.chains[i].evidence);
+            jb_obj_close(&p);
+        }
+        jb_arr_close(&p);
+        jb_key(&p, "verified_findings"); jb_arr_open(&p);
+        for (i = 0; i < sc->collab.nfindings; i++) {
+            const CollabFinding *fn = &sc->collab.findings[i];
+            if (fn->status != FINDING_VERIFIED) continue;
+            jb_obj_open(&p);
+            jb_kv_i64(&p, "id", fn->id);
+            jb_kv_hex64(&p, "va", fn->va);
+            jb_kv_str(&p, "category", fn->category);
+            jb_kv_i64(&p, "severity", fn->severity);
+            jb_kv_i64(&p, "confidence", fn->confidence);
+            jb_kv_str(&p, "title", fn->title);
+            jb_kv_str(&p, "detail", fn->detail);
+            jb_obj_close(&p);
+        }
+        jb_arr_close(&p);
+        jb_key(&p, "recommended_next_steps"); jb_arr_open(&p);
+        if (sc->swarm.chains_done > 0) jb_str(&p, "Decompile anchor functions of each synthesized attack chain.");
+        if (sc->swarm.decoded_iocs_done > 0) jb_str(&p, "Inspect decoded/Base64/runtime IOCs and cross-reference callers.");
+        if (sc->swarm.dynamic_done > 0) jb_str(&p, "Run emu_unpack_diff on unpacking stubs and commit on a Chronicle branch.");
+        if (sc->swarm.vulns_done > 0) jb_str(&p, "Verify argument taint flow on reachable buffer/command sinks.");
+        if (sc->swarm.nchains == 0 && sc->swarm.vulns_done == 0) jb_str(&p, "Inspect top_targets via decompile_function and get_xrefs.");
+        jb_arr_close(&p);
+        jb_obj_close(&p);
+    } else if (!strcmp(name, "emu_unpack_diff")) {
+        uint64_t va = 0, seed_va = 0;
+        size_t off = 0;
+        int max_steps = (int)json_get_i64(args, "max_steps", 512);
+        const char *seed_text = json_get_str(args, "seed_text", "");
+        const char *branch = json_get_str(args, "apply_on_branch", "");
+        EmuTrace tr;
+        if (!parse_target_addr(sc, args, "va", "offset", "symbol", &va, &off)) va = sc->bin.entry;
+        if (!va || !emu_run_ex(&sc->bin, va, max_steps, NULL,
+                               seed_text[0] ? (const uint8_t *)seed_text : NULL,
+                               seed_text[0] ? strlen(seed_text) : 0,
+                               &seed_va, NULL, NULL, &tr)) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "emulation failed"); jb_obj_close(&p);
+        } else {
+            int applied = 0;
+            bool branched = false;
+            if (branch[0] && tr.npatches > 0) {
+                char err[128];
+                if (chron_create_branch(&sc->collab.chron, branch, "HEAD", "emulator", "dynamic unpack", err, sizeof err) &&
+                    scalpel_chronicle_checkout(sc, branch, err, sizeof err)) {
+                    branched = true;
+                    for (i = 0; i < tr.npatches; i++) {
+                        size_t poff = 0;
+                        if (binary_va_to_off(&sc->bin, tr.patches[i].va, &poff) && poff < sc->bin.len) {
+                            scalpel_patch_byte(sc, poff, tr.patches[i].val);
+                            applied++;
+                        }
+                    }
+                    scalpel_chronicle_commit(sc, "emulator", "dynamic", "apply sandbox unpack diff", NULL);
+                    mutated = true;
+                }
+            }
+            jb_obj_open(&p);
+            jb_kv_hex64(&p, "start_va", tr.start_va);
+            jb_kv_i64(&p, "steps_executed", tr.steps_executed);
+            jb_kv_bool(&p, "self_modified", tr.self_modified);
+            jb_kv_i64(&p, "diff_bytes", tr.npatches);
+            if (branched) {
+                jb_kv_str(&p, "applied_branch", branch);
+                jb_kv_i64(&p, "applied_bytes", applied);
+            }
+            jb_key(&p, "patches"); jb_arr_open(&p);
+            for (i = 0; i < tr.npatches; i++) {
+                size_t poff = 0;
+                binary_va_to_off(&sc->bin, tr.patches[i].va, &poff);
+                jb_obj_open(&p);
+                jb_kv_hex64(&p, "va", tr.patches[i].va);
+                jb_kv_u64(&p, "off", (uint64_t)poff);
+                jb_kv_u64(&p, "orig", tr.patches[i].orig);
+                jb_kv_u64(&p, "val", tr.patches[i].val);
+                jb_obj_close(&p);
+            }
+            jb_arr_close(&p);
+            jb_obj_close(&p);
+        }
+    } else if (!strcmp(name, "inspect_function_deep")) {
+        uint64_t va = 0;
+        size_t off = 0;
+        const BinFunction *fn = NULL;
+        bool do_emu = json_get_bool(args, "emulate", false);
+        const char *seed_text = json_get_str(args, "seed_text", "");
+        if (!parse_target_addr(sc, args, "va", "offset", "symbol", &va, &off)) va = sc->bin.entry;
+        fn = scalpel_function_at(sc, va);
+        if (!fn) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "function not found at target"); jb_obj_close(&p);
+        } else {
+            IntelCtx ic;
+            FuncIntel fi;
+            uint64_t path[16];
+            char pstr[256], caps[160];
+            char *pseudo = (char *)malloc(32768);
+            int npath = 0, k;
+            scalpel_intel_ctx(sc, &ic);
+            intel_analyze_func(&ic, fn, &fi);
+            intel_format_caps(fi.caps, caps, sizeof caps);
+            if (pseudo) intel_decompile_func(&ic, fn, pseudo, 32768);
+            if (sc->bin.entry) {
+                npath = analysis_find_call_path(sc->xref_edges, sc->nxref_edges,
+                                                sc->funcs, sc->nfuncs,
+                                                sc->bin.entry, fn->addr, 8, path, 16);
+                analysis_format_call_path(sc->funcs, sc->nfuncs, path, npath, pstr, sizeof pstr);
+            } else pstr[0] = '\0';
+
+            jb_obj_open(&p);
+            jb_kv_hex64(&p, "va", fn->addr);
+            jb_kv_u64(&p, "off", (uint64_t)fn->off);
+            jb_kv_u64(&p, "size", fn->size);
+            jb_kv_str(&p, "name", fi.name);
+            if (fi.proto[0]) jb_kv_str(&p, "prototype", fi.proto);
+            jb_kv_str(&p, "capabilities", caps);
+            jb_kv_i64(&p, "risk_score", fi.risk_score);
+            jb_kv_i64(&p, "complexity", fi.complexity);
+            jb_kv_i64(&p, "blocks", fi.nblocks);
+            jb_kv_i64(&p, "loops", fi.nloops);
+            jb_kv_i64(&p, "stack_frame", fi.stack_frame);
+            jb_kv_i64(&p, "inferred_args", fi.inferred_args);
+            jb_kv_bool(&p, "reachable_from_entry", npath > 0);
+            if (pstr[0]) jb_kv_str(&p, "entry_path", pstr);
+            jb_key(&p, "callers"); jb_arr_open(&p);
+            for (k = 0; k < fi.ncallers; k++) {
+                char cn[96]; intel_resolve_name(&ic, fi.callers[k], cn, sizeof cn);
+                jb_obj_open(&p); jb_kv_hex64(&p, "va", fi.callers[k]); jb_kv_str(&p, "name", cn); jb_obj_close(&p);
+            }
+            jb_arr_close(&p);
+            jb_key(&p, "callees"); jb_arr_open(&p);
+            for (k = 0; k < fi.ncallees; k++) {
+                char cn[96]; intel_resolve_name(&ic, fi.callees[k], cn, sizeof cn);
+                jb_obj_open(&p); jb_kv_hex64(&p, "va", fi.callees[k]); jb_kv_str(&p, "name", cn); jb_obj_close(&p);
+            }
+            jb_arr_close(&p);
+            jb_key(&p, "strings"); jb_arr_open(&p);
+            for (k = 0; k < fi.nstrs; k++) jb_str(&p, sc->strings[fi.str_idx[k]].text);
+            jb_arr_close(&p);
+            jb_key(&p, "findings"); jb_arr_open(&p);
+            for (k = 0; k < sc->collab.nfindings; k++) {
+                const CollabFinding *cf = &sc->collab.findings[k];
+                if (cf->va >= fn->addr && cf->va - fn->addr < (fn->size ? fn->size : 0x400)) {
+                    jb_obj_open(&p);
+                    jb_kv_i64(&p, "id", cf->id);
+                    jb_kv_str(&p, "category", cf->category);
+                    jb_kv_i64(&p, "severity", cf->severity);
+                    jb_kv_str(&p, "title", cf->title);
+                    jb_obj_close(&p);
+                }
+            }
+            jb_arr_close(&p);
+            jb_kv_str(&p, "pseudocode", pseudo ? pseudo : "");
+            if (do_emu) {
+                EmuTrace tr;
+                uint64_t sva = 0;
+                if (emu_run_ex(&sc->bin, fn->addr, 256, NULL,
+                               seed_text[0] ? (const uint8_t *)seed_text : NULL,
+                               seed_text[0] ? strlen(seed_text) : 0,
+                               &sva, NULL, NULL, &tr)) {
+                    jb_key(&p, "emulation");
+                    jb_obj_open(&p);
+                    jb_kv_i64(&p, "steps", tr.steps_executed);
+                    jb_kv_i64(&p, "unique_pcs", tr.unique_pcs);
+                    jb_kv_hex64(&p, "ret_val", tr.ret_val);
+                    jb_kv_bool(&p, "self_modified", tr.self_modified);
+                    jb_kv_bool(&p, "hit_antidebug", tr.hit_antidebug);
+                    jb_kv_i64(&p, "patch_count", tr.npatches);
+                    jb_kv_str(&p, "stop_reason", tr.stop_reason);
+                    jb_obj_close(&p);
+                }
+            }
+            jb_obj_close(&p);
+            free(pseudo);
+        }
+    } else if (!strcmp(name, "find_magic_constants")) {
+        int lim = (int)json_get_i64(args, "limit", 64);
+        IntelCtx ic;
+        MagicConstHit hits[128];
+        int nh;
+        if (lim <= 0 || lim > 128) lim = 64;
+        scalpel_intel_ctx(sc, &ic);
+        nh = intel_scan_magic_constants(&ic, hits, lim);
+        jb_obj_open(&p);
+        jb_kv_i64(&p, "count", nh);
+        jb_key(&p, "constants"); jb_arr_open(&p);
+        for (i = 0; i < nh; i++) {
+            jb_obj_open(&p);
+            jb_kv_hex64(&p, "value", hits[i].value);
+            jb_kv_str(&p, "name", hits[i].name);
+            jb_kv_str(&p, "category", hits[i].category);
+            jb_kv_u64(&p, "off", (uint64_t)hits[i].off);
+            jb_kv_hex64(&p, "va", hits[i].va);
+            jb_kv_bool(&p, "in_code", hits[i].in_code);
+            if (hits[i].func_va) jb_kv_hex64(&p, "func_va", hits[i].func_va);
+            jb_obj_close(&p);
+        }
+        jb_arr_close(&p);
+        jb_obj_close(&p);
+    } else if (!strcmp(name, "diff_binary_regions")) {
+        uint64_t va_a = 0, va_b = 0;
+        size_t off_a = 0, off_b = 0;
+        int len = (int)json_get_i64(args, "length", 64);
+        bool ok_a = parse_target_addr(sc, args, "va_a", "off_a", NULL, &va_a, &off_a);
+        bool ok_b = parse_target_addr(sc, args, "va_b", "off_b", NULL, &va_b, &off_b);
+        if (len <= 0) len = 64;
+        if (len > 4096) len = 4096;
+        if (!ok_a || !ok_b || off_a >= sc->bin.len || off_b >= sc->bin.len) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "invalid va_a/off_a or va_b/off_b"); jb_obj_close(&p);
+        } else {
+            size_t avail = sc->bin.len - off_a;
+            size_t n = (size_t)len, k;
+            int diffs = 0;
+            bool same_xor = true;
+            uint8_t xkey = 0;
+            if (sc->bin.len - off_b < avail) avail = sc->bin.len - off_b;
+            if (n > avail) n = avail;
+            if (n > 0) xkey = (uint8_t)(sc->bin.data[off_a] ^ sc->bin.data[off_b]);
+            for (k = 0; k < n; k++) {
+                uint8_t a = sc->bin.data[off_a + k], b = sc->bin.data[off_b + k];
+                if (a != b) diffs++;
+                if ((uint8_t)(a ^ b) != xkey) same_xor = false;
+            }
+            jb_obj_open(&p);
+            jb_kv_u64(&p, "length", (uint64_t)n);
+            jb_kv_i64(&p, "diff_bytes", diffs);
+            jb_kv_dbl(&p, "entropy_a", shannon_entropy(sc->bin.data + off_a, n));
+            jb_kv_dbl(&p, "entropy_b", shannon_entropy(sc->bin.data + off_b, n));
+            if (same_xor && xkey != 0) jb_kv_hex64(&p, "constant_xor_key", xkey);
+            jb_key(&p, "first_diffs"); jb_arr_open(&p);
+            {
+                int emitted = 0;
+                for (k = 0; k < n && diffs > 0 && emitted < 32; k++) {
+                    if (sc->bin.data[off_a + k] != sc->bin.data[off_b + k]) {
+                        jb_obj_open(&p);
+                        jb_kv_u64(&p, "rel_off", (uint64_t)k);
+                        jb_kv_u64(&p, "a", sc->bin.data[off_a + k]);
+                        jb_kv_u64(&p, "b", sc->bin.data[off_b + k]);
+                        jb_obj_close(&p);
+                        emitted++;
+                    }
+                }
+            }
+            jb_arr_close(&p);
+            jb_obj_close(&p);
+        }
+    } else if (!strcmp(name, "trace_data_xrefs_recursive")) {
+        uint64_t va = 0, span = json_get_u64(args, "span", 1);
+        int max_d = (int)json_get_i64(args, "max_depth", 3);
+        int lim = (int)json_get_i64(args, "limit", 64);
+        IntelCtx ic;
+        DataXrefHop hops[128];
+        int nh;
+        if (!json_get_addr(args, "va", &va) || !va) {
+            is_err = true;
+            jb_obj_open(&p); jb_kv_str(&p, "error", "va required"); jb_obj_close(&p);
+        } else {
+            if (lim <= 0 || lim > 128) lim = 64;
+            scalpel_intel_ctx(sc, &ic);
+            nh = intel_trace_data_xrefs(&ic, va, span ? span : 1, max_d, hops, lim);
+            jb_obj_open(&p);
+            jb_kv_hex64(&p, "data_va", va);
+            jb_kv_i64(&p, "count", nh);
+            jb_key(&p, "hops"); jb_arr_open(&p);
+            for (i = 0; i < nh; i++) {
+                char fn_name[96];
+                fn_name[0] = '\0';
+                if (hops[i].func_va) intel_resolve_name(&ic, hops[i].func_va, fn_name, sizeof fn_name);
+                jb_obj_open(&p);
+                jb_kv_i64(&p, "depth", hops[i].depth);
+                jb_kv_hex64(&p, "target_va", hops[i].data_va);
+                jb_kv_hex64(&p, "ref_va", hops[i].ref_va);
+                jb_kv_hex64(&p, "func_va", hops[i].func_va);
+                if (fn_name[0]) jb_kv_str(&p, "func_name", fn_name);
+                jb_obj_close(&p);
+            }
+            jb_arr_close(&p);
+            jb_obj_close(&p);
+        }
+    } else if (!strcmp(name, "batch_annotate")) {
+        const char *author = json_get_str(args, "author", "agent");
+        const char *cmsg = json_get_str(args, "commit_message", "");
+        const JsonVal *arr;
+        int rn_ok = 0, cm_ok = 0, pr_ok = 0, fn_ok = 0;
+        arr = json_obj_get(args, "renames");
+        if (arr && arr->type == JSON_ARR) {
+            for (i = 0; i < arr->u.arr.count; i++) {
+                uint64_t va = 0;
+                const char *nm = json_get_str(arr->u.arr.items[i], "name", "");
+                if (json_get_addr(arr->u.arr.items[i], "va", &va) && nm[0] &&
+                    !collab_find_conflict_lock(&sc->collab, author, va, va + 1) &&
+                    scalpel_rename(sc, va, nm, author)) rn_ok++;
+            }
+        }
+        arr = json_obj_get(args, "comments");
+        if (arr && arr->type == JSON_ARR) {
+            for (i = 0; i < arr->u.arr.count; i++) {
+                uint64_t va = 0;
+                const char *tx = json_get_str(arr->u.arr.items[i], "text", "");
+                if (json_get_addr(arr->u.arr.items[i], "va", &va) &&
+                    scalpel_set_comment(sc, va, tx, author)) cm_ok++;
+            }
+        }
+        arr = json_obj_get(args, "protos");
+        if (arr && arr->type == JSON_ARR) {
+            for (i = 0; i < arr->u.arr.count; i++) {
+                uint64_t va = 0;
+                const char *sg = json_get_str(arr->u.arr.items[i], "signature", "");
+                if (json_get_addr(arr->u.arr.items[i], "va", &va) && sg[0] &&
+                    scalpel_set_proto(sc, va, sg, author)) pr_ok++;
+            }
+        }
+        arr = json_obj_get(args, "findings");
+        if (arr && arr->type == JSON_ARR) {
+            for (i = 0; i < arr->u.arr.count; i++) {
+                const JsonVal *o = arr->u.arr.items[i];
+                uint64_t va = 0;
+                const char *tt = json_get_str(o, "title", "");
+                json_get_addr(o, "va", &va);
+                if (tt[0] && collab_finding_add(&sc->collab, va, json_get_u64(o, "len", 0),
+                                                json_get_str(o, "category", "note"),
+                                                parse_severity_str(json_get_str(o, "severity", "info"), 0),
+                                                (int)json_get_i64(o, "confidence", 75),
+                                                tt, json_get_str(o, "detail", ""), author))
+                    fn_ok++;
+            }
+        }
+        if (cmsg[0]) scalpel_chronicle_commit(sc, author, "agent", cmsg, NULL);
+        jb_obj_open(&p);
+        jb_kv_i64(&p, "renames_applied", rn_ok);
+        jb_kv_i64(&p, "comments_applied", cm_ok);
+        jb_kv_i64(&p, "protos_applied", pr_ok);
+        jb_kv_i64(&p, "findings_added", fn_ok);
+        if (cmsg[0]) jb_kv_str(&p, "chronicle_head", sc->collab.chron.head_commit);
+        jb_obj_close(&p);
+        mutated = (rn_ok + cm_ok + pr_ok + fn_ok) > 0 || cmsg[0] != '\0';
+    } else if (!strcmp(name, "auto_analyze_overlay")) {
+        IntelCtx ic;
+        BinaryTriage tr;
+        scalpel_intel_ctx(sc, &ic);
+        intel_triage(&ic, &tr);
+        jb_obj_open(&p);
+        jb_kv_bool(&p, "has_overlay", tr.overlay_size > 0);
+        jb_kv_u64(&p, "overlay_off", tr.overlay_off);
+        jb_kv_u64(&p, "overlay_size", tr.overlay_size);
+        jb_kv_dbl(&p, "overlay_entropy", tr.overlay_entropy);
+        if (tr.overlay_size > 0 && tr.overlay_off < (uint64_t)sc->bin.len) {
+            size_t ov = (size_t)tr.overlay_off;
+            size_t pl = (size_t)(tr.overlay_size < 64 ? tr.overlay_size : 64);
+            char hx[129], asc[65];
+            size_t k;
+            const char *magic = "unknown";
+            const uint8_t *d = sc->bin.data + ov;
+            if (pl >= 4 && d[0] == 'P' && d[1] == 'K' && d[2] == 3 && d[3] == 4) magic = "ZIP/JAR/APK";
+            else if (pl >= 4 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F') magic = "ELF";
+            else if (pl >= 2 && d[0] == 'M' && d[1] == 'Z') magic = "PE/MZ";
+            else if (pl >= 3 && d[0] == 0x1f && d[1] == 0x8b && d[2] == 0x08) magic = "GZIP";
+            else if (pl >= 5 && !memcmp(d, "%PDF-", 5)) magic = "PDF";
+            else if (pl >= 8 && !memcmp(d, "SQLite ", 7)) magic = "SQLite";
+            else if (pl >= 4 && !memcmp(d, "MEI\x0c", 4)) magic = "PyInstaller";
+            for (k = 0; k < pl; k++) {
+                snprintf(hx + k * 2, 3, "%02x", d[k]);
+                asc[k] = (d[k] >= 32 && d[k] < 127) ? (char)d[k] : '.';
+            }
+            hx[pl * 2] = '\0';
+            asc[pl] = '\0';
+            jb_kv_str(&p, "magic_hint", magic);
+            jb_kv_str(&p, "head_hex", hx);
+            jb_kv_str(&p, "head_ascii", asc);
+        }
+        jb_obj_close(&p);
         is_err = true;
         jb_obj_open(&p);
         jb_kv_str(&p, "error", "unknown tool");
@@ -1955,7 +2664,13 @@ static void handle_prompts_list(const JsonVal *id, JsonBuf *out) {
         { "analyze-function", "Deep function reverse-engineering: decompile, inspect xrefs, rename, comment, and record findings." },
         { "deobfuscate-binary", "Recover stack strings, XOR decoders, API hashes, and unflatten control flow." },
         { "multi-agent-coordinate", "Lead coordinator workflow using Task Board, Locks, Message Bus, and Chronicle branching/merging." },
-        { "multi-agent-worker", "Specialist worker workflow for parallel collaborative RE using Chronicle timelines and peer review." }
+        { "multi-agent-worker", "Specialist worker workflow for parallel collaborative RE using Chronicle timelines and peer review." },
+        { "hunt-secrets-and-crypto", "Automatically discover keys, tokens, Base64/XOR hidden IOCs, crypto constants, locks, and embedded payloads." },
+        { "trace-attack-surface", "Enumerate reachable vulnerability sinks from entry, trace call chains, and prioritize high-risk functions." },
+        { "dynamic-unpack-and-diff", "Safely emulate suspicious stubs/functions, extract runtime unpack diffs onto a Chronicle branch, and re-analyze." },
+        { "audit-vulnerabilities", "Deep security audit combining triage mitigations, swarm chains, pseudocode review, and peer-verified findings." },
+        { "reverse-crypto-routine", "Locate crypto/hash tables and magic constants, trace referencing functions, decompile & emulate key schedules." },
+        { "inspect-overlay-and-payloads", "Detect trailing overlays, carved payloads, embedded configs, and extract unpack diffs cleanly." }
     };
     size_t i;
     rpc_ok_begin(out, id);
@@ -1997,6 +2712,27 @@ static void handle_prompts_get(const JsonVal *id, const JsonVal *params, JsonBuf
                "3) For speculative patches, fork a Chronicle branch via chronicle_branch + chronicle_checkout. "
                "4) Decompile, annotate (rename_symbol/set_comment/set_prototype), add findings (finding_add), commit with chronicle_commit, "
                "update task_update(status='review', handoff_to='@verifier'), and message the swarm.";
+    else if (!strcmp(name, "hunt-secrets-and-crypto"))
+        text = "1) Call swarm_run(run_to_completion=true) and analyze_secrets_and_iocs(include_deobf=true). "
+               "2) Use decode_data on suspicious Base64/XOR/ADD blobs. 3) Follow ref_va/ref_func with decompile_function and get_xrefs. "
+               "4) Record verified keys/endpoints via finding_add and commit to Chronicle.";
+    else if (!strcmp(name, "trace-attack-surface"))
+        text = "1) Call triage_report to inspect mitigations (NX/PIE/Canary/RELRO/Fortify/CET/entry_anomaly). "
+               "2) Call find_vuln_sinks(reachable_only=true). 3) Trace full chains via find_call_paths and decompile each hop. "
+               "4) Assess exploitability, annotate assumptions, and export get_workflow_report.";
+    else if (!strcmp(name, "dynamic-unpack-and-diff"))
+        text = "1) Run emu_run_function on entry or suspected decoder stubs (pass seed_text if parser/check). "
+               "2) Inspect runtime_buffers, indirect_targets, and patch_count. "
+               "3) Run emu_unpack_diff(apply_on_branch='dyn/unpacked') to snapshot decrypted bytes safely off main, then re-decompile & diff.";
+    else if (!strcmp(name, "audit-vulnerabilities"))
+        text = "1) Call get_workflow_report(run_swarm_if_idle=true). 2) Cross-check every attack_chain anchor function via decompile_function. "
+               "3) Verify or dispute hypotheses via finding_review with exact evidence. 4) Commit Chronicle milestone tag and export_report.";
+    else if (!strcmp(name, "reverse-crypto-routine"))
+        text = "1) Call find_magic_constants and analyze_secrets_and_iocs. 2) Trace references with trace_data_xrefs_recursive. "
+               "3) Call inspect_function_deep(emulate=true) on each crypto anchor. 4) Label keys/IVs and routines with batch_annotate + commit.";
+    else if (!strcmp(name, "inspect-overlay-and-payloads"))
+        text = "1) Call auto_analyze_overlay and triage_report. 2) Inspect high-entropy regions via read_bytes/diff_binary_regions. "
+               "3) Test Base64/hex/URL/XOR decoding via decode_data. 4) Record carved payload offsets & Chronicle checkpoint.";
     else {
         rpc_err(out, id, -32602, "unknown prompt");
         return;
