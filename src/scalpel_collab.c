@@ -1176,13 +1176,31 @@ size_t collab_export_report_md(const CollabHub *h, const BinaryFile *b,
     if (tr) {
         md_printf(&mo, "\n## Security Triage & Posture\n");
         md_printf(&mo, "- **Verdict**: %s (Risk Score: **%d/100**)\n", tr->verdict, tr->overall_risk);
-        md_printf(&mo, "- **Mitigations**: NX=%s | PIE/ASLR=%s | Signed=%s | Stripped=%s | RWX sections=%d\n",
+        md_printf(&mo, "- **Mitigations**: NX=%s | PIE/ASLR=%s | Canary=%s | RELRO=%s | Fortify=%s | CET=%s | CFG=%s | Signed=%s | Stripped=%s | RWX=%d%s%s\n",
                   tr->has_nx ? "yes" : "NO", tr->has_pie ? "yes" : "no",
-                  tr->is_signed ? "yes" : "no", tr->is_stripped ? "yes" : "no", tr->rwx_sections);
+                  tr->has_canary ? "yes" : "no",
+                  tr->has_full_relro ? "full" : (tr->has_relro ? "partial" : "no"),
+                  tr->has_fortify ? "yes" : "no", tr->has_cet ? "yes" : "no",
+                  tr->has_cfg ? "yes" : "no",
+                  tr->is_signed ? "yes" : "no", tr->is_stripped ? "yes" : "no",
+                  tr->rwx_sections,
+                  tr->elf_exec_stack ? " | **EXEC-STACK**" : "",
+                  tr->entry_anomaly ? " | **ENTRY-ANOMALY**" : "");
+        if (tr->import_hash[0])
+            md_printf(&mo, "- **Import Hash (SHA-256)**: `%s`\n", tr->import_hash);
+        if (tr->compiler_hint[0])
+            md_printf(&mo, "- **Compiler / Toolchain**: `%s`\n", tr->compiler_hint);
+        if (tr->pe_timestamp)
+            md_printf(&mo, "- **PE TimeDateStamp**: `0x%08x` (DllChars `0x%04x`)\n", tr->pe_timestamp, tr->pe_dll_chars);
+        if (tr->overlay_size > 0)
+            md_printf(&mo, "- **Trailing Overlay**: %llu bytes @ `0x%llx` (entropy %.2f)\n",
+                      (unsigned long long)tr->overlay_size, (unsigned long long)tr->overlay_off, tr->overlay_entropy);
+        if (tr->packer_hint[0])
+            md_printf(&mo, "- **Packer Hint**: `%s`\n", tr->packer_hint);
         md_printf(&mo, "- **Entropy**: avg %.2f, max %.2f (%s)\n",
                   tr->avg_entropy, tr->max_entropy, tr->likely_packed ? "LIKELY PACKED" : "normal");
-        md_printf(&mo, "- **Scale**: %d functions, %d strings, %d xref edges\n",
-                  tr->total_funcs, tr->total_strings, tr->total_xref_edges);
+        md_printf(&mo, "- **Scale**: %d functions, %d strings, %d xref edges, %d init/TLS section(s)\n",
+                  tr->total_funcs, tr->total_strings, tr->total_xref_edges, tr->init_count);
         if (tr->ntop_targets > 0) {
             md_printf(&mo, "\n### Top Priority Targets\n");
             for (i = 0; i < tr->ntop_targets && i < 8; i++) {
