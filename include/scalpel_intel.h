@@ -39,6 +39,11 @@ typedef struct {
 #define CAP_OBFUSCATED  (1u << 8)
 #define CAP_COMPLEX     (1u << 9)
 #define CAP_STRINGS     (1u << 10)
+#define CAP_PERSIST     (1u << 11)
+#define CAP_INJECT      (1u << 12)
+#define CAP_PRIVILEGE   (1u << 13)
+#define CAP_SYNC        (1u << 14)
+#define CAP_VULN_SINK   (1u << 15)
 
 #define INTEL_MAX_REFS 64
 typedef struct {
@@ -85,6 +90,23 @@ typedef struct {
 typedef struct {
     bool     has_nx;         /* no RWX sections */
     bool     has_pie;        /* PIE / dynamic / Mach-O ASLR hint */
+    bool     has_canary;     /* stack protector (__stack_chk_fail) */
+    bool     has_relro;      /* ELF PT_GNU_RELRO */
+    bool     has_full_relro; /* ELF BIND_NOW / DF_BIND_NOW */
+    bool     has_fortify;    /* __*_chk fortified libc imports */
+    bool     has_cet;        /* endbr64 / Intel CET hints */
+    bool     has_cfg;        /* PE Control Flow Guard (GUARD_CF) */
+    bool     elf_exec_stack; /* ELF PT_GNU_STACK with PF_X */
+    bool     entry_anomaly;  /* entry point outside executable section */
+    int      init_count;     /* constructor / TLS callback count */
+    uint32_t pe_timestamp;   /* PE COFF TimeDateStamp (0 if non-PE) */
+    uint16_t pe_dll_chars;   /* PE Optional Header DllCharacteristics */
+    uint64_t overlay_off;    /* trailing bytes offset past last section */
+    uint64_t overlay_size;   /* trailing overlay length (0 = none) */
+    double   overlay_entropy;/* Shannon entropy of overlay bytes */
+    char     compiler_hint[64];/* ELF .comment compiler/toolchain hint */
+    char     import_hash[65];  /* SHA-256 of sorted lowercase imported names */
+    char     packer_hint[64];/* suspicious section/packer signature */
     bool     is_stripped;    /* no defined FUNC symbols */
     bool     is_signed;      /* codesig_size > 0 */
     bool     likely_packed;  /* max entropy > 7.2 or high-entropy exec section */
@@ -114,6 +136,36 @@ typedef struct {
     uint64_t to_va;
     int      depth;
 } CallGraphEdge;
+
+typedef struct {
+    uint32_t    value;
+    size_t      off;
+    uint64_t    va;
+    uint64_t    func_va;     /* enclosing function VA (0 if in data) */
+    bool        in_code;
+    const char *name;
+    const char *category;    /* crypto, hash, vm, protocol, debug */
+} MagicConstHit;
+
+typedef struct {
+    uint64_t data_va;
+    uint64_t ref_va;
+    uint64_t func_va;
+    int      depth;
+} DataXrefHop;
+
+/* Lookup a 32-bit value against known crypto/hash/VM/magic constants.
+   Returns human-readable label (or NULL). Populates *out_cat if non-NULL. */
+const char *intel_lookup_magic_const(uint32_t val, const char **out_cat);
+
+/* Scan binary data (LE+BE) and disassembled immediates for known magic
+   constants. Returns hit count written to `out` (up to `max_out`). */
+int intel_scan_magic_constants(const IntelCtx *ctx, MagicConstHit *out, int max_out);
+
+/* Trace recursive data xrefs from `data_va` -> referencing functions -> callers
+   up to `max_depth` (clamped 1..5). Returns hop count written to `out`. */
+int intel_trace_data_xrefs(const IntelCtx *ctx, uint64_t data_va, uint64_t span,
+                           int max_depth, DataXrefHop *out, int max_out);
 
 /* Analyze a single function into `out`. Returns false on invalid input. */
 bool intel_analyze_func(const IntelCtx *ctx, const BinFunction *fn, FuncIntel *out);

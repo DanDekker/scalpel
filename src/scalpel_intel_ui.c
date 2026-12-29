@@ -328,9 +328,12 @@ static void draw_intel_triage_view(App *app, Rect body) {
         gfx_fill_rounded(g, rect_make(x, y, w, 6), th->track, color_rgba(0,0,0,0), 3);
         gfx_fill_rounded(g, rect_make(x, y, w * (float)tr.overall_risk / 100.0f, 6), vc, color_rgba(0,0,0,0), 3);
         y += 14;
-        snprintf(line, sizeof line, "NX: %s   PIE/ASLR: %s   Signed: %s   Stripped: %s",
-                 tr.has_nx ? "ON" : "OFF (RWX)", tr.has_pie ? "YES" : "NO",
-                 tr.is_signed ? "YES" : "NO", tr.is_stripped ? "YES" : "NO");
+        snprintf(line, sizeof line, "NX:%s PIE:%s Canary:%s RELRO:%s Fortify:%s CET:%s Signed:%s",
+                 tr.has_nx ? "ON" : "OFF", tr.has_pie ? "Y" : "N",
+                 tr.has_canary ? "Y" : "N",
+                 tr.has_full_relro ? "FULL" : (tr.has_relro ? "PART" : "N"),
+                 tr.has_fortify ? "Y" : "N", tr.has_cet ? "Y" : "N",
+                 tr.is_signed ? "Y" : "N");
         itext(g, rect_make(x, y, w, 16), line, th->text_primary, 0, 1);
         y += 18;
         snprintf(line, sizeof line, "Entropy: avg %.2f / max %.2f   Packed: %s   RWX secs: %d",
