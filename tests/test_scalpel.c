@@ -6115,6 +6115,523 @@ static void test_emulator_and_autonomous_swarm(void) {
     }
 }
 
+static void test_deep_autonomy_and_workflows(void) {
+    /* 1. ARM64 ADRP+ADD data xref fusion + call-path reachability BFS */
+    {
+        BinaryFile ab;
+        BinSection secs[2];
+        BinFunction fns[3];
+        XrefEdge *edges;
+        int nedges = 0;
+        uint64_t path[8];
+        char ptxt[128];
+        uint8_t img[0x2000];
+        memset(img, 0, sizeof img);
+        memset(&ab, 0, sizeof ab);
+        memset(secs, 0, sizeof secs);
+        memset(fns, 0, sizeof fns);
+        /* 0x1000: fn_a calls fn_b (bl 0x1020); fn_b loads string @ 0x2010 via adrp x0,0x2000; add x0,x0,#0x10 and calls fn_c (bl 0x1040) */
+        put32le(img, 0x00, 0x94000008u); /* bl +0x20 -> 0x1020 */
+        put32le(img, 0x04, 0xD65F03C0u); /* ret */
+        put32le(img, 0x20, 0x90000000u | (1u << 29)); /* adrp x0, 0x2000 (immlo=1, immhi=0) */
+        put32le(img, 0x24, 0x91004000u); /* add x0, x0, #0x10 */
+        put32le(img, 0x28, 0x94000006u); /* bl +0x18 -> 0x1040 */
+        put32le(img, 0x2C, 0xD65F03C0u); /* ret */
+        put32le(img, 0x40, 0xD65F03C0u); /* ret */
+        memcpy(img + 0x1010, "SecretKey", 10);
+
+        ab.data = img; ab.len = sizeof img;
+        ab.format = BIN_MACHO64; ab.arch = ARCH_ARM64; ab.is64 = true; ab.little_endian = true;
+        ab.entry = 0x1000;
+        strcpy(secs[0].name, ".text"); secs[0].file_off = 0; secs[0].file_size = 0x100;
+        secs[0].vaddr = 0x1000; secs[0].mem_size = 0x100; secs[0].flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        strcpy(secs[1].name, ".rodata"); secs[1].file_off = 0x1000; secs[1].file_size = 0x100;
+        secs[1].vaddr = 0x2000; secs[1].mem_size = 0x100; secs[1].flags = BIN_SEC_READ | BIN_SEC_ALLOC;
+        ab.secs = secs; ab.nsec = 2;
+
+        fns[0].addr = 0x1000; fns[0].off = 0x00; fns[0].size = 0x20; strcpy(fns[0].name, "fn_entry");
+        fns[1].addr = 0x1020; fns[1].off = 0x20; fns[1].size = 0x20; strcpy(fns[1].name, "fn_mid");
+        fns[2].addr = 0x1040; fns[2].off = 0x40; fns[2].size = 0x20; strcpy(fns[2].name, "fn_sink");
+
+        edges = analysis_xref_edges(&ab, &nedges);
+        CHECK(edges != NULL && nedges >= 3);
+        {
+            XrefEdge hits[8];
+            int nh = analysis_xrefs_to(edges, nedges, 0x2010, 1, hits, 8);
+            CHECK(nh >= 1 && hits[0].kind == XREF_DATA && hits[0].from_va == 0x1024);
+        }
+        {
+            int np = analysis_find_call_path(edges, nedges, fns, 3, 0x1000, 0x1040, 6, path, 8);
+            CHECK(np == 3 && path[0] == 0x1000 && path[1] == 0x1020 && path[2] == 0x1040);
+            analysis_format_call_path(fns, 3, path, np, ptxt, sizeof ptxt);
+            CHECK(!strcmp(ptxt, "fn_entry -> fn_mid -> fn_sink"));
+        }
+        free(edges);
+    }
+
+    /* 2. Deobf: C7 45 dword stack string, movabs qword stack string, 2-byte XOR, ADD shift, decoders, hashes */
+    {
+        uint8_t buf[512];
+        BinaryFile b;
+        BinSection secs[2];
+        DeobfResults dr;
+        uint8_t dec[128];
+        size_t dn;
+        int algo = -1, i;
+        bool saw_dword = false, saw_qword = false, saw_mxor = false, saw_add = false;
+        char rname[96];
+
+        memset(buf, 0, sizeof buf);
+        /* .text: C7 45 f0 "PASS" ; C7 45 f4 "WD12" ; movabs rax, "SECRET!!" ; mov [rbp-0x20], rax ; cmp rax,rax ; jne +2 */
+        {
+            static const uint8_t code[] = {
+                0xC7, 0x45, 0xF0, 'P', 'A', 'S', 'S',
+                0xC7, 0x45, 0xF4, 'W', 'D', '1', '2',
+                0x48, 0xB8, 'S', 'E', 'C', 'R', 'E', 'T', '!', '!',
+                0x48, 0x89, 0x45, 0xE0,
+                0x48, 0x39, 0xC0, /* cmp rax, rax */
+                0x75, 0x02,       /* jne +2 (opaque) */
+                0x90, 0x90, 0xC3
+            };
+            memcpy(buf, code, sizeof code);
+        }
+        /* .rodata @ 0x100: 2-byte XOR of "https://hidden.example/c2\0" with {0xAA, 0xBB} */
+        {
+            const char *msg = "https://hidden.example/c2";
+            size_t ml = strlen(msg), k;
+            uint8_t keys[2] = { 0xAA, 0xBB };
+            for (k = 0; k <= ml; k++) buf[0x100 + k] = (uint8_t)msg[k] ^ keys[k & 1u];
+        }
+        /* .rodata @ 0x140: ADD +0x55 of "secret admin command line\0" */
+        {
+            const char *msg = "secret admin command line";
+            size_t ml = strlen(msg), k;
+            for (k = 0; k <= ml; k++) buf[0x140 + k] = (uint8_t)(msg[k] + 0x55);
+        }
+        memset(&b, 0, sizeof b);
+        memset(secs, 0, sizeof secs);
+        b.data = buf; b.len = sizeof buf; b.format = BIN_ELF64; b.arch = ARCH_X86_64; b.is64 = true; b.little_endian = true;
+        strcpy(secs[0].name, ".text"); secs[0].file_off = 0; secs[0].file_size = 0x80;
+        secs[0].vaddr = 0x401000; secs[0].mem_size = 0x80; secs[0].flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        strcpy(secs[1].name, ".rodata"); secs[1].file_off = 0x100; secs[1].file_size = 0x100;
+        secs[1].vaddr = 0x402000; secs[1].mem_size = 0x100; secs[1].flags = BIN_SEC_READ | BIN_SEC_ALLOC;
+        b.secs = secs; b.nsec = 2;
+
+        CHECK(deobf_analyze(&b, &dr));
+        for (i = 0; i < dr.nstrs; i++) {
+            if (dr.strs[i].kind == DEOBF_STR_STACK && strstr(dr.strs[i].text, "PASSWD12")) saw_dword = true;
+            if (dr.strs[i].kind == DEOBF_STR_STACK && strstr(dr.strs[i].text, "SECRET!!")) saw_qword = true;
+            if (dr.strs[i].kind == DEOBF_STR_XOR_MULTI && strstr(dr.strs[i].text, "https://hidden.example/c2")) saw_mxor = true;
+            if (dr.strs[i].kind == DEOBF_STR_ADD && strstr(dr.strs[i].text, "secret admin command line")) saw_add = true;
+        }
+        CHECK(saw_dword && saw_qword);
+        CHECK(saw_mxor);
+        CHECK(saw_add);
+        {
+            bool saw_op = false;
+            for (i = 0; i < dr.nannots; i++)
+                if (dr.annots[i].kind == ANN_OPAQUE) saw_op = true;
+            CHECK(saw_op);
+        }
+        deobf_free(&dr);
+
+        /* Decoders + expanded API hashes (incl. uppercase ROR13) */
+        dn = deobf_decode_base64("aHR0cHM6Ly9leGFtcGxlLmNvbQ==", 28, dec, sizeof dec - 1);
+        dec[dn] = '\0';
+        CHECK(dn == 19 && !strcmp((const char *)dec, "https://example.com"));
+        CHECK(deobf_resolve_hash(deobf_hash_fnv1a("WinHttpOpen"), HASH_FNV1A, &algo, rname, sizeof rname));
+        CHECK(!strcmp(rname, "WinHttpOpen"));
+        CHECK(deobf_resolve_hash(deobf_hash_ror13("VIRTUALALLOC"), HASH_ROR13, &algo, rname, sizeof rname));
+        CHECK(!strcmp(rname, "VirtualAlloc"));
+    }
+
+    /* 3. Emulator deep tests: leave/ret + self-modifying unpack EmuPatch + syscall name + seed_text + ARM64 post-index loop */
+    {
+        /* x86-64: push rbp; mov rbp, rsp; sub rsp, 16; mov byte [rip+0x12], 'O'; mov byte [rip+0x0d], 'K';
+           mov eax, 1; syscall(write); mov eax, 0x77; leave; ret */
+        static const uint8_t xcode[] = {
+            0x55,                         /* push rbp */
+            0x48, 0x89, 0xE5,             /* mov rbp, rsp */
+            0x48, 0x83, 0xEC, 0x10,       /* sub rsp, 16 */
+            0xC6, 0x05, 0x15, 0x00, 0x00, 0x00, 'O', /* mov byte [rip+0x15], 'O' -> 0x401024 */
+            0xC6, 0x05, 0x0F, 0x00, 0x00, 0x00, 'K', /* mov byte [rip+0x0f], 'K' -> 0x401025 */
+            0xB8, 0x01, 0x00, 0x00, 0x00, /* mov eax, 1 (write) */
+            0x0F, 0x05,                   /* syscall */
+            0xB8, 0x77, 0x00, 0x00, 0x00, /* mov eax, 0x77 */
+            0xC9,                         /* leave */
+            0xC3,                         /* ret */
+            0x00, 0x00, 0x00, 0x00        /* target bytes @ 0x401024 */
+        };
+        BinaryFile b;
+        BinSection sec;
+        EmuTrace tr;
+        uint64_t seed_va = 0;
+        memset(&b, 0, sizeof b);
+        memset(&sec, 0, sizeof sec);
+        b.data = (uint8_t *)malloc(sizeof xcode);
+        CHECK(b.data != NULL);
+        memcpy(b.data, xcode, sizeof xcode);
+        b.len = sizeof xcode; b.format = BIN_ELF64; b.arch = ARCH_X86_64; b.is64 = true; b.entry = 0x401000;
+        strcpy(sec.name, ".text"); sec.file_off = 0; sec.file_size = sizeof xcode;
+        sec.vaddr = 0x401000; sec.mem_size = sizeof xcode; sec.flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        b.secs = &sec; b.nsec = 1;
+
+        CHECK(emu_run_ex(&b, 0x401000, 128, NULL, (const uint8_t *)"INPUT", 5, &seed_va, NULL, NULL, &tr));
+        CHECK(seed_va >= EMU_HEAP_BASE);
+        CHECK(tr.ret_val == 0x77);
+        CHECK(tr.self_modified);
+        CHECK(tr.npatches == 2 && tr.patches[0].val == 'O' && tr.patches[1].val == 'K');
+        CHECK(tr.unique_pcs >= 8);
+        CHECK(tr.ncalls >= 1 && strstr(tr.calls[0].target_name, "write") != NULL);
+        CHECK(memcmp(b.data, xcode, sizeof xcode) == 0); /* sandbox preserved */
+        free(b.data);
+    }
+    {
+        /* ARM64 post-index XOR loop:
+           0x00: adrp x0, 0x2000 (immlo=1)  -> 0x90000000 | (1<<29) | 0
+           0x04: add x0, x0, #0
+           0x08: movz w3, #0x5A
+           0x0C: movz x4, #6
+           0x10: ldrb w2, [x0]
+           0x14: eor w2, w2, w3
+           0x18: strb w2, [x0], #1  (post-index writeback!)
+           0x1C: subs x4, x4, #1
+           0x20: b.ne -0x10 (to 0x10)
+           0x24: ret */
+        uint8_t img[0x1040];
+        BinaryFile ab;
+        BinSection secs[2];
+        EmuTrace tr;
+        int k;
+        bool saw_hi = false;
+        memset(img, 0, sizeof img);
+        put32le(img, 0x00, 0x90000000u | (1u << 29));
+        put32le(img, 0x04, 0x91000000u);
+        put32le(img, 0x08, 0x52800B43u); /* movz w3, #0x5a */
+        put32le(img, 0x0C, 0xD28000C4u); /* movz x4, #6 */
+        put32le(img, 0x10, 0x39400002u); /* ldrb w2, [x0] */
+        put32le(img, 0x14, 0x4A030042u); /* eor w2, w2, w3 */
+        put32le(img, 0x18, 0x38001402u); /* strb w2, [x0], #1 */
+        put32le(img, 0x1C, 0xF1000484u); /* subs x4, x4, #1 */
+        put32le(img, 0x20, 0x54FFFF81u); /* b.ne -0x10 -> 0x10 */
+        put32le(img, 0x24, 0xD65F03C0u); /* ret */
+        for (k = 0; k < 6; k++) img[0x1000 + k] = (uint8_t)("SCALP!"[k] ^ 0x5A);
+
+        memset(&ab, 0, sizeof ab);
+        memset(secs, 0, sizeof secs);
+        ab.data = img; ab.len = sizeof img; ab.format = BIN_MACHO64; ab.arch = ARCH_ARM64; ab.is64 = true; ab.little_endian = true;
+        ab.entry = 0x1000;
+        strcpy(secs[0].name, ".text"); secs[0].file_off = 0; secs[0].file_size = 0x40;
+        secs[0].vaddr = 0x1000; secs[0].mem_size = 0x40; secs[0].flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        strcpy(secs[1].name, ".data"); secs[1].file_off = 0x1000; secs[1].file_size = 0x40;
+        secs[1].vaddr = 0x2000; secs[1].mem_size = 0x40; secs[1].flags = BIN_SEC_READ | BIN_SEC_WRITE | BIN_SEC_ALLOC;
+        ab.secs = secs; ab.nsec = 2;
+
+        CHECK(emu_run(&ab, 0x1000, 128, NULL, NULL, NULL, &tr));
+        CHECK(tr.npatches == 6);
+        for (k = 0; k < tr.nbufs; k++)
+            if (tr.bufs[k].is_string && strstr(tr.bufs[k].preview, "SCALP!")) saw_hi = true;
+        CHECK(saw_hi);
+    }
+
+    /* 4. Decompiler call-arg recovery (ARM64) */
+    {
+        uint8_t a64[16];
+        BinaryFile ab;
+        BinFunction fns[2];
+        IntelCtx aic;
+        char code[8192];
+        /* movz x0, #0x2a ; bl +0x0c (0x1010) ; ret */
+        put32le(a64, 0, 0xD2800540u);
+        put32le(a64, 4, 0x94000003u);
+        put32le(a64, 8, 0xD65F03C0u);
+        put32le(a64, 12, 0xD65F03C0u);
+        memset(&ab, 0, sizeof ab);
+        ab.data = a64; ab.len = sizeof a64; ab.arch = ARCH_ARM64; ab.is64 = true; ab.little_endian = true;
+        ab.secs = (BinSection *)calloc(1, sizeof(BinSection)); ab.nsec = ab.sec_cap = 1;
+        strcpy(ab.secs[0].name, ".text"); ab.secs[0].vaddr = 0x1000; ab.secs[0].file_off = 0;
+        ab.secs[0].file_size = 16; ab.secs[0].mem_size = 16; ab.secs[0].flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        memset(fns, 0, sizeof fns);
+        fns[0].addr = 0x1000; fns[0].off = 0; fns[0].size = 12; strcpy(fns[0].name, "caller");
+        fns[1].addr = 0x1010; fns[1].off = 12; fns[1].size = 4; strcpy(fns[1].name, "callee");
+        memset(&aic, 0, sizeof aic);
+        aic.bin = &ab; aic.funcs = fns; aic.nfuncs = 2;
+        CHECK(intel_decompile_func(&aic, &fns[0], code, sizeof code) > 0);
+        CHECK(strstr(code, "0x2a") != NULL && strstr(code, "callee(") != NULL);
+        free(ab.secs);
+    }
+
+    /* 5. 8-Phase Autonomous Swarm (Base64 C2, GZIP/PDF/JSON carving, chains, evidence audit, new MCP tools & prompts) */
+    {
+        static const uint8_t GZIP_HDR[12] = { 0x1f,0x8b,0x08,0x00,0,0,0,0,0,0x03,0xaa,0xbb };
+        static const uint8_t PDF_HDR[10]  = "%PDF-1.7\n";
+        static const uint8_t AES_SBOX[16] = { 0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76 };
+        static const uint8_t EC_OID[9]    = { 0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01 };
+        ScalpelState sc;
+        size_t orig_len, extra = 1024;
+        uint8_t *big;
+        const char *tmp_path = "tests/.tmp_deep_swarm.bin";
+        FILE *f;
+        JsonVal *v;
+
+        scalpel_init(&sc, NULL);
+        orig_len = sc.bin.len;
+        big = (uint8_t *)calloc(1, orig_len + extra);
+        CHECK(big != NULL);
+        memcpy(big, sc.bin.data, orig_len);
+        {
+            size_t p = orig_len + 16;
+            const char *b64_c2 = "aHR0cHM6Ly9iYWNrZG9vci5leGFtcGxlL2MycA=="; /* https://backdoor.example/c2p */
+            const char *aws = "AKIAIOSFODNN7EXAMPLE";
+            const char *jcfg = "{\"c2\":\"https://cfg.example/api\",\"token\":\"xyz123\"}";
+            const char *adbg = "frida-agent-64";
+            const char *mtx = "Global\\ImplantLock";
+            memcpy(big + p, b64_c2, strlen(b64_c2) + 1); p += 64;
+            memcpy(big + p, aws, strlen(aws) + 1);       p += 32;
+            memcpy(big + p, jcfg, strlen(jcfg) + 1);     p += 96;
+            memcpy(big + p, adbg, strlen(adbg) + 1);     p += 32;
+            memcpy(big + p, mtx, strlen(mtx) + 1);       p += 32;
+            memcpy(big + p, AES_SBOX, sizeof AES_SBOX);  p += 32;
+            memcpy(big + p, EC_OID, sizeof EC_OID);      p += 32;
+            memcpy(big + p, GZIP_HDR, sizeof GZIP_HDR);  p += 96;
+            memcpy(big + p, PDF_HDR, 9);
+        }
+        f = fopen(tmp_path, "wb");
+        CHECK(f != NULL);
+        if (f) { fwrite(big, 1, orig_len + extra, f); fclose(f); }
+        free(big);
+
+        CHECK(scalpel_open_path(&sc, tmp_path));
+        CHECK(scalpel_swarm_run_all(&sc) >= 8);
+        CHECK(sc.swarm.phase == SWARM_DONE);
+        CHECK(!sc.dirty);
+        CHECK(sc.swarm.b64_decoded_done >= 1);
+        CHECK(sc.swarm.decoded_iocs_done >= 1);
+        CHECK(sc.swarm.embedded_done >= 2);
+        CHECK(sc.swarm.crypto_done >= 2);
+        CHECK(sc.swarm.chains_done >= 2);
+        CHECK(sc.swarm.verified_done >= 1);
+        CHECK(sc.swarm.overall_risk >= 40);
+        CHECK(collab_agent_find(&sc.collab, "correlator") != NULL);
+        CHECK(collab_agent_find(&sc.collab, "synth") != NULL);
+        CHECK(chron_resolve_ref(&sc.collab.chron, "swarm-audit") >= 0);
+
+        /* New MCP tools & workflow prompts */
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/list\"}");
+        {
+            const JsonVal *tools = json_obj_get(json_obj_get(v, "result"), "tools");
+            CHECK(tools && tools->type == JSON_ARR && tools->u.arr.count >= 58);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"analyze_secrets_and_iocs\",\"arguments\":{\"include_deobf\":true}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"decode_data\",\"arguments\":{\"encoding\":\"base64\",\"data\":\"aHR0cHM6Ly9iYWNrZG9vci5leGFtcGxlL2MycA==\"}}}");
+        {
+            const JsonVal *c = json_obj_get(json_obj_get(v, "result"), "content");
+            const char *txt = (c && c->type == JSON_ARR && c->u.arr.count > 0) ? json_get_str(c->u.arr.items[0], "text", "") : "";
+            CHECK(strstr(txt, "https://backdoor.example/c2p") != NULL);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"find_vuln_sinks\",\"arguments\":{}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"find_call_paths\",\"arguments\":{\"to_va\":\"0x401000\"}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"get_workflow_report\",\"arguments\":{\"run_swarm_if_idle\":false}}}");
+        {
+            const JsonVal *c = json_obj_get(json_obj_get(v, "result"), "content");
+            const char *txt = (c && c->type == JSON_ARR && c->u.arr.count > 0) ? json_get_str(c->u.arr.items[0], "text", "") : "";
+            CHECK(strstr(txt, "attack_chains") != NULL);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"emu_unpack_diff\",\"arguments\":{\"max_steps\":64}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"prompts/get\",\"params\":{\"name\":\"hunt-secrets-and-crypto\"}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"prompts/get\",\"params\":{\"name\":\"dynamic-unpack-and-diff\"}}");
+        json_free(v);
+
+        scalpel_free(&sc);
+        remove(tmp_path);
+    }
+}
+
+static void test_wave2_deep_capabilities(void) {
+    /* 1. Magic constant scanner (TEA delta, FNV-1a prime, VMware VMXh) + recursive data xref tracer */
+    {
+        uint8_t img[0x200];
+        BinaryFile b;
+        BinSection secs[2];
+        BinFunction fns[2];
+        IntelCtx ic;
+        MagicConstHit mhits[16];
+        int nm;
+        memset(img, 0, sizeof img);
+        put32le(img, 0x04, 0x9e3779b9u); /* TEA/XTEA delta in .text */
+        put32le(img, 0x104, 0x564d5868u); /* VMware VMXh in .rodata */
+        memset(&b, 0, sizeof b);
+        memset(secs, 0, sizeof secs);
+        memset(fns, 0, sizeof fns);
+        b.data = img; b.len = sizeof img; b.format = BIN_ELF64; b.arch = ARCH_X86_64; b.is64 = true; b.little_endian = true;
+        strcpy(secs[0].name, ".text"); secs[0].file_off = 0; secs[0].file_size = 0x80;
+        secs[0].vaddr = 0x401000; secs[0].mem_size = 0x80; secs[0].flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        strcpy(secs[1].name, ".rodata"); secs[1].file_off = 0x100; secs[1].file_size = 0x80;
+        secs[1].vaddr = 0x402000; secs[1].mem_size = 0x80; secs[1].flags = BIN_SEC_READ | BIN_SEC_ALLOC;
+        b.secs = secs; b.nsec = 2;
+        fns[0].addr = 0x401000; fns[0].off = 0; fns[0].size = 0x40; strcpy(fns[0].name, "tea_round");
+        memset(&ic, 0, sizeof ic);
+        ic.bin = &b; ic.funcs = fns; ic.nfuncs = 1;
+        nm = intel_scan_magic_constants(&ic, mhits, 16);
+        CHECK(nm >= 2);
+        {
+            bool saw_tea = false, saw_vm = false;
+            int k;
+            for (k = 0; k < nm; k++) {
+                if (mhits[k].value == 0x9e3779b9u && mhits[k].in_code && mhits[k].func_va == 0x401000) saw_tea = true;
+                if (mhits[k].value == 0x564d5868u && !strcmp(mhits[k].category, "vm")) saw_vm = true;
+            }
+            CHECK(saw_tea && saw_vm);
+        }
+    }
+
+    /* 2. 4-byte repeating XOR + hex/URL decoders */
+    {
+        uint8_t buf[256], dec[128];
+        BinaryFile b;
+        BinSection sec;
+        DeobfResults dr;
+        const char *secret = "https://stage2.example/payload";
+        const uint8_t key4[4] = { 0xA1, 0xB2, 0xC3, 0xD4 };
+        size_t sl = strlen(secret), k, dn;
+        bool saw_xor4 = false;
+        memset(buf, 0, sizeof buf);
+        for (k = 0; k <= sl; k++) buf[0x20 + k] = (uint8_t)secret[k] ^ key4[k & 3u];
+        memset(&b, 0, sizeof b);
+        memset(&sec, 0, sizeof sec);
+        b.data = buf; b.len = sizeof buf; b.format = BIN_ELF64; b.arch = ARCH_X86_64; b.is64 = true; b.little_endian = true;
+        strcpy(sec.name, ".rodata"); sec.file_off = 0; sec.file_size = sizeof buf;
+        sec.vaddr = 0x402000; sec.mem_size = sizeof buf; sec.flags = BIN_SEC_READ | BIN_SEC_ALLOC;
+        b.secs = &sec; b.nsec = 1;
+        CHECK(deobf_analyze(&b, &dr));
+        for (k = 0; k < (size_t)dr.nstrs; k++)
+            if (dr.strs[k].kind == DEOBF_STR_XOR_MULTI && strstr(dr.strs[k].text, "https://stage2.example/payload"))
+                saw_xor4 = true;
+        CHECK(saw_xor4);
+        deobf_free(&dr);
+
+        dn = deobf_decode_hex("68747470733a2f2f612e62", 22, dec, sizeof dec - 1);
+        dec[dn] = '\0';
+        CHECK(dn == 11 && !strcmp((const char *)dec, "https://a.b"));
+        dn = deobf_decode_url("https%3A%2F%2Fc2.invalid%2Fok", 29, dec, sizeof dec - 1);
+        dec[dn] = '\0';
+        CHECK(dn == 21 && !strcmp((const char *)dec, "https://c2.invalid/ok"));
+    }
+
+    /* 3. Structured decompiler: local var decls, single-block if (...) { ... }, magic const annotation */
+    {
+        /* x86-64: mov [rbp-8], 0x9e3779b9 ; cmp eax, 1 ; jne +4 (to ret) ; mov eax, 2 ; ret */
+        static const uint8_t code[] = {
+            0xC7, 0x45, 0xF8, 0xB9, 0x79, 0x37, 0x9E, /* mov dword [rbp-8], 0x9e3779b9 */
+            0x83, 0xF8, 0x01,                         /* cmp eax, 1 */
+            0x75, 0x05,                               /* jne +5 -> ret */
+            0xB8, 0x02, 0x00, 0x00, 0x00,             /* mov eax, 2 */
+            0xC3                                      /* ret */
+        };
+        BinaryFile b;
+        BinSection sec;
+        BinFunction fn;
+        IntelCtx ic;
+        char out[8192];
+        memset(&b, 0, sizeof b);
+        memset(&sec, 0, sizeof sec);
+        memset(&fn, 0, sizeof fn);
+        memset(&ic, 0, sizeof ic);
+        b.data = (uint8_t *)code; b.len = sizeof code; b.arch = ARCH_X86_64; b.is64 = true; b.little_endian = true;
+        strcpy(sec.name, ".text"); sec.file_off = 0; sec.file_size = sizeof code;
+        sec.vaddr = 0x401000; sec.mem_size = sizeof code; sec.flags = BIN_SEC_READ | BIN_SEC_EXEC | BIN_SEC_ALLOC;
+        b.secs = &sec; b.nsec = 1;
+        fn.addr = 0x401000; fn.off = 0; fn.size = sizeof code; strcpy(fn.name, "tea_gate");
+        ic.bin = &b; ic.funcs = &fn; ic.nfuncs = 1;
+        CHECK(intel_decompile_func(&ic, &fn, out, sizeof out) > 0);
+        CHECK(strstr(out, "int64_t var_8;") != NULL);
+        CHECK(strstr(out, "magic: TEA/XTEA") != NULL);
+        CHECK(strstr(out, "if (eax == 0x1) {") != NULL || strstr(out, "if (eax == 1) {") != NULL);
+    }
+
+    /* 4. Swarm Wave 2 (hex/URL/reversed IOCs, trailing overlay, magic consts) + 6 new compound MCP tools */
+    {
+        ScalpelState sc;
+        size_t orig_len, extra = 512;
+        uint8_t *big;
+        const char *tmp_path = "tests/.tmp_wave2.bin";
+        FILE *f;
+        JsonVal *v;
+        scalpel_init(&sc, NULL);
+        orig_len = sc.bin.len;
+        big = (uint8_t *)calloc(1, orig_len + extra);
+        CHECK(big != NULL);
+        memcpy(big, sc.bin.data, orig_len);
+        {
+            size_t p = orig_len + 16;
+            const char *hex_url = "68747470733a2f2f68657863322e696e76616c6964"; /* https://hexc2.invalid */
+            const char *pct_url = "https%3A%2F%2Furlc2.invalid%2Fapi";
+            const char *rev_url = "2c/dilavni.ver//:sptth"; /* https://rev.invalid/c2 */
+            memcpy(big + p, hex_url, strlen(hex_url) + 1); p += 64;
+            memcpy(big + p, pct_url, strlen(pct_url) + 1); p += 64;
+            memcpy(big + p, rev_url, strlen(rev_url) + 1); p += 64;
+            put32le(big, p, 0x9e3779b9u);
+        }
+        f = fopen(tmp_path, "wb");
+        CHECK(f != NULL);
+        if (f) { fwrite(big, 1, orig_len + extra, f); fclose(f); }
+        free(big);
+
+        CHECK(scalpel_open_path(&sc, tmp_path));
+        CHECK(scalpel_swarm_run_all(&sc) >= 8);
+        CHECK(sc.swarm.decoded_iocs_done >= 3);
+        CHECK(sc.swarm.overlay_size >= 64);
+
+        /* Verify 64 MCP tools + all 6 new compound workflow tools + 2 new prompts */
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/list\"}");
+        {
+            const JsonVal *tools = json_obj_get(json_obj_get(v, "result"), "tools");
+            CHECK(tools && tools->type == JSON_ARR && tools->u.arr.count >= 64);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_function_deep\",\"arguments\":{\"emulate\":true}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"find_magic_constants\",\"arguments\":{}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"diff_binary_regions\",\"arguments\":{\"off_a\":0,\"off_b\":16,\"length\":16}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":\"trace_data_xrefs_recursive\",\"arguments\":{\"va\":\"0x402000\",\"max_depth\":2}}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"batch_annotate\",\"arguments\":{\"author\":\"wave2\",\"comments\":[{\"va\":\"0x401000\",\"text\":\"batch checked\"}],\"commit_message\":\"wave2 batch\"}}}");
+        CHECK(sc.collab.chron.ncommits >= 3);
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"auto_analyze_overlay\",\"arguments\":{}}}");
+        {
+            const JsonVal *c = json_obj_get(json_obj_get(v, "result"), "content");
+            const char *txt = (c && c->type == JSON_ARR && c->u.arr.count > 0) ? json_get_str(c->u.arr.items[0], "text", "") : "";
+            CHECK(strstr(txt, "\"has_overlay\":true") != NULL);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":67,\"method\":\"tools/call\",\"params\":{\"name\":\"decode_data\",\"arguments\":{\"encoding\":\"url\",\"data\":\"https%3A%2F%2Fok.test\"}}}");
+        {
+            const JsonVal *c = json_obj_get(json_obj_get(v, "result"), "content");
+            const char *txt = (c && c->type == JSON_ARR && c->u.arr.count > 0) ? json_get_str(c->u.arr.items[0], "text", "") : "";
+            CHECK(strstr(txt, "https://ok.test") != NULL);
+        }
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"prompts/get\",\"params\":{\"name\":\"reverse-crypto-routine\"}}");
+        json_free(v);
+        v = mcp_call_ok(&sc, "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"prompts/get\",\"params\":{\"name\":\"inspect-overlay-and-payloads\"}}");
+        json_free(v);
+
+        scalpel_free(&sc);
+        remove(tmp_path);
+    }
+}
+
 int main(void) {
     /* keep recents persistence hermetic: suite-local file unless the
        caller already chose one */
@@ -6124,6 +6641,8 @@ int main(void) {
     test_chronicle_spacetime_vcs();
     test_multi_agent_and_mcp();
     test_emulator_and_autonomous_swarm();
+    test_deep_autonomy_and_workflows();
+    test_wave2_deep_capabilities();
     test_robustness_pass();
     test_deobf();
     test_deobf_fixes();
