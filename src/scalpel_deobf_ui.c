@@ -25,7 +25,10 @@ static bool min_rect(Ui *ui, Rect r) {
     return rect_contains(r, (float)ui->input.mx, (float)ui->input.my);
 }
 static const char *str_tag(int kind) {
-    return kind == DEOBF_STR_STUB ? "XOR" : kind == DEOBF_STR_STACK ? "STK" : "RUN";
+    return kind == DEOBF_STR_STUB ? "XOR"
+         : kind == DEOBF_STR_STACK ? "STK"
+         : kind == DEOBF_STR_XOR_MULTI ? "MXR"
+         : kind == DEOBF_STR_ADD ? "ADD" : "RUN";
 }
 static const char *hash_algo_name(int a) {
     return a == HASH_ROR13 ? "ROR13" : a == HASH_CRC32 ? "CRC32" : a == HASH_DJB2 ? "DJB2" : "FNV1A";
@@ -152,7 +155,10 @@ static void draw_detail(App *app, Rect area) {
     if (sc->deobf_sel_kind == 0 && sc->deobf_sel_idx >= 0 && sc->deobf_sel_idx < sc->deobf.nstrs) {
         const DecodedString *s = &sc->deobf.strs[sc->deobf_sel_idx];
         const char *kname = s->kind == DEOBF_STR_STUB ? "XOR decoder stub"
-                          : s->kind == DEOBF_STR_STACK ? "stack string" : "single-byte XOR run";
+                          : s->kind == DEOBF_STR_STACK ? "stack string"
+                          : s->kind == DEOBF_STR_XOR_MULTI ? "multi-byte XOR run"
+                          : s->kind == DEOBF_STR_ADD ? "ADD/SUB shifted string"
+                          : "single-byte XOR run";
         snprintf(line, sizeof line, "%s", kname);
         dtext(g, rect_make(area.x + 14, y, area.w - 28, 18), line, th->text_primary, 0, 2);
         y += 30;

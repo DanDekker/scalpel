@@ -15,12 +15,18 @@
 #include "scalpel_analysis.h"
 #include "scalpel_disasm.h"
 
-typedef enum { DEOBF_STR_STUB = 0, DEOBF_STR_STACK = 1, DEOBF_STR_XORRUN = 2 } DecodedKind;
+typedef enum {
+    DEOBF_STR_STUB = 0,
+    DEOBF_STR_STACK = 1,
+    DEOBF_STR_XORRUN = 2,
+    DEOBF_STR_XOR_MULTI = 3,
+    DEOBF_STR_ADD = 4
+} DecodedKind;
 typedef struct {
     size_t   off;         /* file offset of encoded bytes */
     uint64_t va;          /* VA of buffer (0 when runtime-relative, e.g. stack) */
     int      len;         /* encoded length */
-    uint8_t  key;         /* XOR key (DEOBF_STR_STACK: unused) */
+    uint8_t  key;         /* XOR/ADD key (DEOBF_STR_STACK: unused) */
     int      kind;        /* DecodedKind */
     char     text[128];   /* decoded printable text */
 } DecodedString;
@@ -73,5 +79,12 @@ uint32_t deobf_hash_fnv1a(const char *s);
    algo_hint: -1 tries all 4 algorithms, else HASH_ROR13..HASH_FNV1A.
    Returns true on match and populates *out_algo and out_name. */
 bool deobf_resolve_hash(uint32_t hv, int algo_hint, int *out_algo, char *out_name, size_t cap);
+
+/* First-party byte decoders (reused by swarm, MCP decode_data, and tests). */
+size_t deobf_decode_base64(const char *src, size_t src_len, uint8_t *out, size_t out_cap);
+size_t deobf_decode_hex(const char *src, size_t src_len, uint8_t *out, size_t out_cap);
+size_t deobf_decode_url(const char *src, size_t src_len, uint8_t *out, size_t out_cap);
+void   deobf_decode_xor(const uint8_t *src, size_t len, const uint8_t *key, size_t key_len, uint8_t *out);
+void   deobf_decode_add(const uint8_t *src, size_t len, uint8_t delta, uint8_t *out);
 
 #endif

@@ -142,11 +142,28 @@ static const char *const API_DICT[] = {
     "InternetReadFile","HttpOpenRequestA","HttpAddRequestHeadersA","InternetCloseHandle",
     "URLDownloadToFileW","InternetOpenW","InternetConnectW",
     "CoInitialize","CoCreateInstance","CoUninitialize",
+    "WinHttpOpen","WinHttpConnect","WinHttpOpenRequest","WinHttpSendRequest",
+    "WinHttpReceiveResponse","WinHttpReadData","WinHttpCloseHandle",
+    "BCryptOpenAlgorithmProvider","BCryptGenerateSymmetricKey","BCryptEncrypt","BCryptDecrypt",
+    "BCryptCreateHash","BCryptHashData","BCryptFinishHash","NCryptOpenKey",
+    "CertOpenStore","CertFindCertificateInStore","CryptImportKey","CryptCreateHash",
+    "CryptHashData","CryptDeriveKey","NtCreateFile","NtMapViewOfSection","NtUnmapViewOfSection",
+    "NtCreateSection","NtDelayExecution","RtlMoveMemory","RtlZeroMemory","RtlCopyMemory",
+    "CreateToolhelp32Snapshot","Process32First","Process32Next","Module32First","Module32Next",
+    "K32EnumProcesses","SetWindowsHookExA","GetAsyncKeyState","BitBlt","GetClipboardData",
+    "OpenClipboard","SetFileAttributesA","SHGetFolderPathA","GetLogicalDrives",
+    "CreateNamedPipeA","ConnectNamedPipe","TransactNamedPipe","bind","listen","accept",
+    "getaddrinfo","sendto","recvfrom","mmap","prctl","sysctl","task_for_pid",
+    "mach_vm_protect","posix_spawn","chmod","chown","unlink","rename","remove",
+    "curl_easy_init","curl_easy_perform","SSL_connect","SSL_write","SSL_read",
+    "EVP_EncryptInit_ex","EVP_DecryptInit_ex","AES_set_encrypt_key",
+    "CreateMutexW","OpenMutexA","OpenMutexW","CreateProcessInternalW",
     NULL
 };
 static const char *const API_MODS[] = {
     "KERNEL32.DLL","USER32.DLL","ADVAPI32.DLL","WS2_32.DLL","NTDLL.DLL",
-    "GDI32.DLL","SHELL32.DLL","MSVCRT.DLL","IPHLPAPI.DLL","WININET.DLL","OLE32.DLL", NULL
+    "GDI32.DLL","SHELL32.DLL","MSVCRT.DLL","IPHLPAPI.DLL","WININET.DLL","OLE32.DLL",
+    "WINHTTP.DLL","BCRYPT.DLL","CRYPT32.DLL","PSAPI.DLL", NULL
 };
 
 static uint32_t hash_variant(int algo, const uint8_t *buf, size_t n) {
@@ -171,6 +188,13 @@ static void resolve_hash(int algo, uint32_t hv, char *out, size_t cap) {
         if (hash_variant(algo, buf, nl) == hv) { snprintf(out, cap, "%s", name); return; }
         buf[nl] = 0;
         if (hash_variant(algo, buf, nl + 1) == hv) { snprintf(out, cap, "%s", name); return; }
+        /* variant 2: UPPERCASE export name (common in ROR13 shellcode resolvers) */
+        if (algo == HASH_ROR13 && nl < sizeof buf) {
+            size_t ui;
+            for (ui = 0; ui < nl; ui++) buf[ui] = (uint8_t)toupper((unsigned char)name[ui]);
+            if (hash_variant(algo, buf, nl) == hv) { snprintf(out, cap, "%s", name); return; }
+            memcpy(buf, name, nl);
+        }
         for (mi = 0; API_MODS[mi]; mi++) {
             const char *mod = API_MODS[mi];
             size_t ml = strlen(mod);
@@ -530,10 +554,26 @@ static void sweep_cb(const BinaryFile *b, size_t off, uint64_t va, const Insn *i
     /* anti-debug indicators */
     if (!strcmp(ins->mnemonic, "rdtsc"))
         add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "rdtsc (timing check?)");
+    if (!strcmp(ins->mnemonic, "rdtscp"))
+        add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "rdtscp (timing check?)");
     if (!strcmp(ins->mnemonic, "cpuid"))
         add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "cpuid (VM check?)");
+    if (!strcmp(ins->mnemonic, "sidt") || !strcmp(ins->mnemonic, "sgdt") || !strcmp(ins->mnemonic, "sldt"))
+        add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "descriptor table read (VM/hypervisor check?)");
+    if (!strcmp(ins->mnemonic, "mrs") &&
+        (strstr(ins->operands, "pmccntr") || strstr(ins->operands, "cntvct")))
+        add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "ARM64 cycle/timer counter read (anti-debug?)");
     if (!strcmp(ins->mnemonic, "int") && !strcmp(f1, "0x2d"))
         add_ann(ctx->r, off, va, ANN_ANTIDEBUG, "int 0x2d (debugger trap)");
+
+    /* opaque predicate: cmp r, r followed by conditional branch (always equal) */
+    if (ins->is_branch && !ins->is_call && strcmp(ins->mnemonic, "jmp") != 0 && strcmp(ins->mnemonic, "b") != 0) {
+        const Rec *r1 = ring_back(ctx, 1);
+        if (r1 && !strcmp(r1->ins.mnemonic, "cmp") && ops_equal2(&r1->ins)) {
+            add_ann(ctx->r, off, va, ANN_OPAQUE,
+                    "opaque predicate (cmp reg, reg yields constant flags)");
+        }
+    }
 
     /* opaque parity predicate: imul r,r,evenK ; and r,1 ; test/cmp r,0 ; jcc */
     if (ins->is_branch && !ins->is_call) {
@@ -674,30 +714,117 @@ static void emit_stack_cluster(DeobfResults *r, DispByte *items, int n, size_t f
     }
 }
 
+static bool imm32_looks_ascii(const uint8_t *p, int *out_len) {
+    int k, alnum = 0, len = 4;
+    for (k = 0; k < 4; k++) {
+        if (p[k] == 0) { len = k; break; }
+        if (!is_print_u8(p[k])) return false;
+        if (isalnum(p[k])) alnum++;
+    }
+    if (len == 0 || (len < 4 && alnum == 0)) return false;
+    /* Require remaining bytes after NUL to be 0 */
+    for (k = len; k < 4; k++) if (p[k] != 0) return false;
+    if (out_len) *out_len = len;
+    return true;
+}
+
+static bool imm64_looks_ascii(const uint8_t *p, int *out_len) {
+    int k, alnum = 0, len = 8;
+    for (k = 0; k < 8; k++) {
+        if (p[k] == 0) { len = k; break; }
+        if (!is_print_u8(p[k])) return false;
+        if (isalnum(p[k])) alnum++;
+    }
+    if (len < 2 || alnum == 0) return false;
+    for (k = len; k < 8; k++) if (p[k] != 0) return false;
+    if (out_len) *out_len = len;
+    return true;
+}
+
 static void scan_stack_x86(const BinaryFile *b, DeobfResults *r) {
     DispByte items[1024];
     int n = 0, base_kind = -1; /* 0 rsp, 1 rbp */
     size_t i = 0, cluster_start = 0, prev_end = 0;
     while (i + 4 <= b->len) {
-        int matched = 0, this_base = -1, plen = 0;
-        int disp = 0;
-        uint8_t val = 0;
+        int matched = 0, this_base = -1, plen = 0, k;
+        int disp = 0, nbytes = 1;
+        uint8_t vals[8];
         const uint8_t *d = b->data;
         if (d[i] == 0xC6 && d[i + 1] == 0x44 && d[i + 2] == 0x24 && i + 5 <= b->len) {
-            this_base = 0; disp = d[i + 3]; val = d[i + 4]; plen = 5; matched = 1;
+            this_base = 0; disp = d[i + 3]; vals[0] = d[i + 4]; nbytes = 1; plen = 5; matched = 1;
         } else if (d[i] == 0xC6 && d[i + 1] == 0x04 && d[i + 2] == 0x24) {
-            this_base = 0; disp = 0; val = d[i + 3]; plen = 4; matched = 1;
+            this_base = 0; disp = 0; vals[0] = d[i + 3]; nbytes = 1; plen = 4; matched = 1;
         } else if (d[i] == 0xC6 && d[i + 1] == 0x45) {
-            this_base = 1; disp = (int8_t)d[i + 2]; val = d[i + 3]; plen = 4; matched = 1;
+            this_base = 1; disp = (int8_t)d[i + 2]; vals[0] = d[i + 3]; nbytes = 1; plen = 4; matched = 1;
+        } else if (d[i] == 0xC7 && d[i + 1] == 0x45 && i + 7 <= b->len) {
+            int al = 0;
+            if (imm32_looks_ascii(d + i + 3, &al)) {
+                this_base = 1; disp = (int8_t)d[i + 2];
+                for (k = 0; k < al; k++) vals[k] = d[i + 3 + k];
+                nbytes = al; plen = 7; matched = 1;
+            }
+        } else if (d[i] == 0xC7 && d[i + 1] == 0x44 && d[i + 2] == 0x24 && i + 8 <= b->len) {
+            int al = 0;
+            if (imm32_looks_ascii(d + i + 4, &al)) {
+                this_base = 0; disp = d[i + 3];
+                for (k = 0; k < al; k++) vals[k] = d[i + 4 + k];
+                nbytes = al; plen = 8; matched = 1;
+            }
+        } else if (d[i] == 0xC7 && d[i + 1] == 0x04 && d[i + 2] == 0x24 && i + 7 <= b->len) {
+            int al = 0;
+            if (imm32_looks_ascii(d + i + 3, &al)) {
+                this_base = 0; disp = 0;
+                for (k = 0; k < al; k++) vals[k] = d[i + 3 + k];
+                nbytes = al; plen = 7; matched = 1;
+            }
+        } else if (d[i] == 0x48 && d[i + 1] >= 0xB8 && d[i + 1] <= 0xBF && i + 14 <= b->len) {
+            /* movabs r64, imm64 ; mov [rbp+disp8], r64  OR  mov [rsp+disp8], r64 */
+            int reg = d[i + 1] - 0xB8;
+            int al = 0;
+            if (imm64_looks_ascii(d + i + 2, &al)) {
+                if (d[i + 10] == 0x48 && d[i + 11] == 0x89 &&
+                    d[i + 12] == (uint8_t)(0x45 + (reg << 3))) {
+                    this_base = 1; disp = (int8_t)d[i + 13];
+                    for (k = 0; k < al; k++) vals[k] = d[i + 2 + k];
+                    nbytes = al; plen = 14; matched = 1;
+                } else if (i + 15 <= b->len && d[i + 10] == 0x48 && d[i + 11] == 0x89 &&
+                           d[i + 12] == (uint8_t)(0x44 + (reg << 3)) && d[i + 13] == 0x24) {
+                    this_base = 0; disp = d[i + 14];
+                    for (k = 0; k < al; k++) vals[k] = d[i + 2 + k];
+                    nbytes = al; plen = 15; matched = 1;
+                } else if (d[i + 10] == 0x48 && d[i + 11] == 0x89 &&
+                           d[i + 12] == (uint8_t)(0x04 + (reg << 3)) && d[i + 13] == 0x24) {
+                    this_base = 0; disp = 0;
+                    for (k = 0; k < al; k++) vals[k] = d[i + 2 + k];
+                    nbytes = al; plen = 14; matched = 1;
+                }
+            }
         }
         if (matched && (n == 0 || (this_base == base_kind && i == prev_end))) {
             if (n == 0) { base_kind = this_base; cluster_start = i; }
-            if (n < 1024) { items[n].disp = disp; items[n].v = val; n++; }
+            for (k = 0; k < nbytes && n < 1024; k++) {
+                items[n].disp = disp + k;
+                items[n].v = vals[k];
+                n++;
+            }
             prev_end = i + (size_t)plen;
             i = prev_end;
             continue;
         }
         if (n > 0) { emit_stack_cluster(r, items, n, cluster_start); n = 0; base_kind = -1; }
+        /* If current instruction matched but broke continuity, start fresh cluster at i. */
+        if (matched) {
+            base_kind = this_base;
+            cluster_start = i;
+            for (k = 0; k < nbytes && n < 1024; k++) {
+                items[n].disp = disp + k;
+                items[n].v = vals[k];
+                n++;
+            }
+            prev_end = i + (size_t)plen;
+            i = prev_end;
+            continue;
+        }
         i++;
     }
     if (n > 0) emit_stack_cluster(r, items, n, cluster_start);
@@ -791,15 +918,13 @@ static void scan_xor_runs_range(const BinaryFile *b, DeobfResults *r,
             }
             if (alive == 0) break;
         }
-        if (alive == 0) continue;
-        /* score every surviving key; the true key decodes to the most
-           text-like plaintext (letters/spaces/vowels), accidental keys
-           plateau lower - first-survivor is not good enough */
+        /* score every surviving single-byte XOR key; if none survive or score
+           too low, fall through to 2-byte XOR and single-byte ADD/SUB checks */
         {
             int best_key = -1, best_score = -1, best_upper = -1;
             size_t best_text_len = 0;
             size_t win_len = wend - start;
-            for (k = 1; k < 256; k++) {
+            if (alive > 0) for (k = 1; k < 256; k++) {
                 uint8_t last_plain;
                 size_t text_len, t;
                 int score = 0, good = 0, upper = 0, alpha = 0, vowels = 0;
@@ -866,6 +991,247 @@ static void scan_xor_runs_range(const BinaryFile *b, DeobfResults *r,
                     ds.text[cpl] = '\0';
                 }
                 push_str(r, &ds);
+            } else if (run_len >= 12 && run_len <= 512) {
+                /* Fallback 1: 2-byte repeating XOR key (strictly gated on English text) */
+                bool ok2[2][256];
+                int lane, bk2[2] = { -1, -1 };
+                size_t t;
+                for (lane = 0; lane < 2; lane++) {
+                    static const uint8_t FREQ2[26] = {
+                        9,1,3,4,12,2,2,6,7,1,1,4,2,7,8,2,1,6,6,10,3,1,2,1,2,0
+                    };
+                    int bs2 = -1;
+                    size_t last_lane = (run_len - 1) & 1u;
+                    for (k = 1; k < 256; k++) ok2[lane][k] = true;
+                    ok2[lane][0] = false;
+                    for (t = (size_t)lane; t + 1 < run_len; t += 2) {
+                        uint8_t by = b->data[start + t];
+                        for (k = 1; k < 256; k++)
+                            if (ok2[lane][k] && !is_print_u8((uint8_t)(by ^ (uint8_t)k))) ok2[lane][k] = false;
+                    }
+                    if ((size_t)lane == last_lane) {
+                        uint8_t last_by = b->data[start + run_len - 1];
+                        for (k = 1; k < 256; k++) {
+                            uint8_t lp = (uint8_t)(last_by ^ (uint8_t)k);
+                            if (ok2[lane][k] && !is_print_u8(lp) && lp != 0) ok2[lane][k] = false;
+                        }
+                    }
+                    for (k = 1; k < 256; k++) {
+                        int sc2 = 0, good2 = 0, cnt2 = 0;
+                        if (!ok2[lane][k]) continue;
+                        for (t = (size_t)lane; t + 1 < run_len; t += 2) {
+                            uint8_t pc = (uint8_t)(b->data[start + t] ^ (uint8_t)k);
+                            cnt2++;
+                            if (isalnum(pc) || pc == ' ' || pc == ':' || pc == '/' || pc == '.') good2++;
+                            if (isalpha(pc)) sc2 += FREQ2[tolower(pc) - 'a'];
+                            else if (pc == ' ') sc2 += 6;
+                            else if (isdigit(pc)) sc2 += 2;
+                            else if (pc == ':' || pc == '/' || pc == '.') sc2 += 1;
+                        }
+                        if ((size_t)lane == last_lane &&
+                            (uint8_t)(b->data[start + run_len - 1] ^ (uint8_t)k) == 0)
+                            sc2 += 4; /* clean NUL terminator bonus */
+                        if (cnt2 > 0 && good2 * 10 >= cnt2 * 9 && sc2 > bs2) {
+                            bs2 = sc2; bk2[lane] = k;
+                        }
+                    }
+                }
+                if (bk2[0] > 0 && bk2[1] > 0 && bk2[0] != bk2[1]) {
+                    size_t last_idx = run_len - 1;
+                    uint8_t lk = (uint8_t)bk2[last_idx & 1u];
+                    uint8_t fl = (uint8_t)(b->data[start + last_idx] ^ lk);
+                    if (is_print_u8(fl) || fl == 0) {
+                        size_t tl = run_len - (fl == 0 ? 1 : 0);
+                        int alpha = 0, vowels = 0, good = 0;
+                        for (t = 0; t < tl; t++) {
+                            uint8_t pc = (uint8_t)(b->data[start + t] ^ (uint8_t)bk2[t & 1u]);
+                            if (isalnum(pc) || pc == ' ' || pc == ':' || pc == '/' || pc == '.') good++;
+                            if (isalpha(pc)) {
+                                alpha++;
+                                if (strchr("aeiouAEIOU", (int)pc)) vowels++;
+                            }
+                        }
+                        if (alpha >= 6 && good * 10 >= (int)tl * 9 && vowels * 100 / alpha >= 24 && vowels * 100 / alpha <= 52) {
+                            DecodedString ds;
+                            uint64_t va = 0;
+                            size_t cpl = tl < sizeof ds.text - 1 ? tl : sizeof ds.text - 1;
+                            memset(&ds, 0, sizeof ds);
+                            ds.off = start; ds.len = (int)run_len;
+                            ds.key = (uint8_t)bk2[0]; ds.kind = DEOBF_STR_XOR_MULTI;
+                            ds.va = binary_off_to_va(b, start, &va) ? va : 0;
+                            for (t = 0; t < cpl; t++)
+                                ds.text[t] = (char)(b->data[start + t] ^ (uint8_t)bk2[t & 1u]);
+                            ds.text[cpl] = '\0';
+                            push_str(r, &ds);
+                            continue;
+                        }
+                    }
+                }
+                /* Fallback 2: single-byte ADD/SUB Caesar cipher (strictly gated) */
+                {
+                    int best_d = 0, best_ds = -1;
+                    for (k = 1; k < 256; k++) {
+                        int scd = 0, good = 0, alpha = 0, vowels = 0;
+                        uint8_t fl = (uint8_t)(b->data[start + run_len - 1] - (uint8_t)k);
+                        size_t tl = run_len - (fl == 0 ? 1 : 0);
+                        if (!is_print_u8(fl) && fl != 0) continue;
+                        if (tl < 12) continue;
+                        for (t = 0; t < tl; t++) {
+                            uint8_t pc = (uint8_t)(b->data[start + t] - (uint8_t)k);
+                            if (!is_print_u8(pc)) { scd = -1; break; }
+                            if (isalnum(pc) || pc == ' ' || pc == ':' || pc == '/' || pc == '.') good++;
+                            if (isalpha(pc)) {
+                                alpha++;
+                                scd += 2;
+                                if (strchr("aeiouAEIOU", (int)pc)) { vowels++; scd += 1; }
+                            } else if (pc == ' ') scd += 3;
+                        }
+                        if (scd >= 0 && alpha >= 6 && good * 10 >= (int)tl * 9 &&
+                            vowels * 100 / alpha >= 24 && vowels * 100 / alpha <= 52 && scd > best_ds) {
+                            best_ds = scd; best_d = k;
+                        }
+                    }
+                    if (best_d > 0) {
+                        DecodedString ds;
+                        uint64_t va = 0;
+                        uint8_t fl = (uint8_t)(b->data[start + run_len - 1] - (uint8_t)best_d);
+                        size_t tl = run_len - (fl == 0 ? 1 : 0);
+                        size_t cpl = tl < sizeof ds.text - 1 ? tl : sizeof ds.text - 1;
+                        memset(&ds, 0, sizeof ds);
+                        ds.off = start; ds.len = (int)run_len;
+                        ds.key = (uint8_t)best_d; ds.kind = DEOBF_STR_ADD;
+                        ds.va = binary_off_to_va(b, start, &va) ? va : 0;
+                        for (t = 0; t < cpl; t++)
+                            ds.text[t] = (char)(b->data[start + t] - (uint8_t)best_d);
+                        ds.text[cpl] = '\0';
+                        push_str(r, &ds);
+                        continue;
+                    }
+                }
+                /* Fallback 3: 4-byte repeating XOR key (runs >= 16 bytes, top-4 per lane
+                   jointly scored on case consistency & English/URL bigrams) */
+                if (run_len >= 16 && run_len <= 512) {
+                    static const uint8_t FREQ4[26] = {
+                        9,1,3,4,12,2,2,6,7,1,1,4,2,7,8,2,1,6,6,10,3,1,2,1,2,0
+                    };
+                    bool ok4[4][256];
+                    int topk[4][4];
+                    int tops[4][4];
+                    int lane4, i0, i1, i2, i3, m;
+                    int best_k4[4] = { -1, -1, -1, -1 }, best_joint = -1;
+                    size_t last_lane4 = (run_len - 1) & 3u;
+                    for (lane4 = 0; lane4 < 4; lane4++) {
+                        for (m = 0; m < 4; m++) { topk[lane4][m] = -1; tops[lane4][m] = -1; }
+                        for (k = 1; k < 256; k++) ok4[lane4][k] = true;
+                        ok4[lane4][0] = false;
+                        for (t = (size_t)lane4; t + 1 < run_len; t += 4) {
+                            uint8_t by = b->data[start + t];
+                            for (k = 1; k < 256; k++)
+                                if (ok4[lane4][k] && !is_print_u8((uint8_t)(by ^ (uint8_t)k))) ok4[lane4][k] = false;
+                        }
+                        if ((size_t)lane4 == last_lane4) {
+                            uint8_t lby = b->data[start + run_len - 1];
+                            for (k = 1; k < 256; k++) {
+                                uint8_t lp = (uint8_t)(lby ^ (uint8_t)k);
+                                if (ok4[lane4][k] && !is_print_u8(lp) && lp != 0) ok4[lane4][k] = false;
+                            }
+                        }
+                        for (k = 1; k < 256; k++) {
+                            int sc4 = 0, good4 = 0, cnt4 = 0;
+                            if (!ok4[lane4][k]) continue;
+                            for (t = (size_t)lane4; t + 1 < run_len; t += 4) {
+                                uint8_t pc = (uint8_t)(b->data[start + t] ^ (uint8_t)k);
+                                cnt4++;
+                                if (isalnum(pc) || pc == ' ' || pc == ':' || pc == '/' || pc == '.' || pc == '-' || pc == '_') good4++;
+                                if (isalpha(pc)) sc4 += FREQ4[tolower(pc) - 'a'] + (islower(pc) ? 1 : 0);
+                                else if (pc == ' ') sc4 += 6;
+                                else if (isdigit(pc)) sc4 += 2;
+                                else if (pc == ':' || pc == '/' || pc == '.') sc4 += 2;
+                            }
+                            if ((size_t)lane4 == last_lane4 &&
+                                (uint8_t)(b->data[start + run_len - 1] ^ (uint8_t)k) == 0) sc4 += 6;
+                            if (cnt4 >= 3 && good4 * 10 >= cnt4 * 9) {
+                                for (m = 0; m < 4; m++) {
+                                    if (sc4 > tops[lane4][m]) {
+                                        int sh;
+                                        for (sh = 3; sh > m; sh--) {
+                                            tops[lane4][sh] = tops[lane4][sh - 1];
+                                            topk[lane4][sh] = topk[lane4][sh - 1];
+                                        }
+                                        tops[lane4][m] = sc4;
+                                        topk[lane4][m] = k;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (i0 = 0; i0 < 4 && topk[0][i0] > 0; i0++)
+                    for (i1 = 0; i1 < 4 && topk[1][i1] > 0; i1++)
+                    for (i2 = 0; i2 < 4 && topk[2][i2] > 0; i2++)
+                    for (i3 = 0; i3 < 4 && topk[3][i3] > 0; i3++) {
+                        int ck[4] = { topk[0][i0], topk[1][i1], topk[2][i2], topk[3][i3] };
+                        char tmp[513];
+                        int alpha = 0, vowels = 0, good = 0, jsc, lower = 0, upper = 0;
+                        size_t last_idx = run_len - 1, tl;
+                        uint8_t fl;
+                        if (ck[0] <= 0 || ck[1] <= 0 || ck[2] <= 0 || ck[3] <= 0) continue;
+                        if (ck[0] == ck[2] && ck[1] == ck[3]) continue;
+                        fl = (uint8_t)(b->data[start + last_idx] ^ (uint8_t)ck[last_idx & 3u]);
+                        if (fl != 0 && !is_print_u8(fl)) continue;
+                        tl = run_len - (fl == 0 ? 1 : 0);
+                        if (tl >= sizeof tmp) continue;
+                        jsc = tops[0][i0] + tops[1][i1] + tops[2][i2] + tops[3][i3];
+                        for (t = 0; t < tl; t++) {
+                            uint8_t pc = (uint8_t)(b->data[start + t] ^ (uint8_t)ck[t & 3u]);
+                            tmp[t] = (char)pc;
+                            if (isalnum(pc) || pc == ' ' || pc == ':' || pc == '/' || pc == '.' || pc == '-' || pc == '_') good++;
+                            if (isalpha(pc)) {
+                                alpha++;
+                                if (islower(pc)) lower++;
+                                else upper++;
+                                if (strchr("aeiouAEIOU", (int)pc)) vowels++;
+                            }
+                        }
+                        tmp[tl] = '\0';
+                        if (alpha < 8 || good * 10 < (int)tl * 9) continue;
+                        if (vowels * 100 / alpha < 24 || vowels * 100 / alpha > 52) continue;
+                        /* Reward case consistency and common English/URL/path motifs */
+                        if (lower > upper * 3 || upper > lower * 3) jsc += 18;
+                        if (strstr(tmp, "://")) jsc += 60;
+                        if (strstr(tmp, "http")) jsc += 35;
+                        if (strstr(tmp, " the ") || strstr(tmp, "ing") || strstr(tmp, "tion")) jsc += 25;
+                        if (strstr(tmp, ".com") || strstr(tmp, ".exe") || strstr(tmp, ".dll") || strstr(tmp, ".example")) jsc += 25;
+                        /* Penalize awkward punctuation adjacent to letters like "e:r" */
+                        for (t = 1; t + 1 < tl; t++) {
+                            if (tmp[t] == ':' && tmp[t + 1] != '/' && tmp[t + 1] != ' ' && !isdigit((unsigned char)tmp[t + 1]))
+                                jsc -= 18;
+                            if (tmp[t] == '/' && isalpha((unsigned char)tmp[t - 1]) && tmp[t - 1] != ':' && isalpha((unsigned char)tmp[t + 1]) &&
+                                strstr(tmp, "://") && t < (size_t)(strstr(tmp, "://") - tmp))
+                                jsc -= 10;
+                        }
+                        if (jsc > best_joint) {
+                            best_joint = jsc;
+                            best_k4[0] = ck[0]; best_k4[1] = ck[1]; best_k4[2] = ck[2]; best_k4[3] = ck[3];
+                        }
+                    }
+                    if (best_k4[0] > 0) {
+                        DecodedString ds;
+                        uint64_t va = 0;
+                        size_t last_idx = run_len - 1;
+                        uint8_t fl = (uint8_t)(b->data[start + last_idx] ^ (uint8_t)best_k4[last_idx & 3u]);
+                        size_t tl = run_len - (fl == 0 ? 1 : 0);
+                        size_t cpl = tl < sizeof ds.text - 1 ? tl : sizeof ds.text - 1;
+                        memset(&ds, 0, sizeof ds);
+                        ds.off = start; ds.len = (int)run_len;
+                        ds.key = (uint8_t)best_k4[0]; ds.kind = DEOBF_STR_XOR_MULTI;
+                        ds.va = binary_off_to_va(b, start, &va) ? va : 0;
+                        for (t = 0; t < cpl; t++)
+                            ds.text[t] = (char)(b->data[start + t] ^ (uint8_t)best_k4[t & 3u]);
+                        ds.text[cpl] = '\0';
+                        push_str(r, &ds);
+                    }
+                }
             }
         }
     }
@@ -1038,7 +1404,10 @@ static void scan_antidebug_literals(const BinaryFile *b, DeobfResults *r) {
         "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess",
         "ZwQueryInformationProcess", "OutputDebugString", "VMware", "VirtualBox",
         "VBox", "hypervisor", "vbox", "QEMU", "qemu", "Sandboxie", "Wireshark",
-        "procmon", "x64dbg", "ollydbg", "idapro", "ghidra", NULL
+        "procmon", "x64dbg", "ollydbg", "idapro", "ghidra",
+        "vboxguest", "vmtoolsd", "frida", "PT_DENY_ATTACH", "P_TRACED",
+        "NtGlobalFlag", "BeingDebugged", "radare2", "Cuckoo",
+        "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", NULL
     };
     int i;
     for (i = 0; NEEDLES[i]; i++) {
@@ -1329,8 +1698,15 @@ static void dedup_strings(DeobfResults *r) {
     qsort(r->strs, (size_t)r->nstrs, sizeof(DecodedString), cmp_str_off);
     for (i = 0; i < r->nstrs; i++) {
         if (w > 0 && r->strs[i].off == r->strs[w - 1].off &&
-            r->strs[i].kind == r->strs[w - 1].kind) continue;
-        /* same off: stub (kind 0) sorts first and wins */
+            r->strs[i].kind == r->strs[w - 1].kind) {
+            /* Back-to-back stack strings share cluster start off; keep distinct texts. */
+            if (r->strs[i].kind == DEOBF_STR_STACK &&
+                strcmp(r->strs[i].text, r->strs[w - 1].text) != 0) {
+                r->strs[w++] = r->strs[i];
+            }
+            continue;
+        }
+        /* same off, different kind: stub (kind 0) sorts first and wins */
         if (w > 0 && r->strs[i].off == r->strs[w - 1].off) continue;
         r->strs[w++] = r->strs[i];
     }
@@ -1372,4 +1748,92 @@ void deobf_free(DeobfResults *r) {
         free(r->flats[i].dead);
     }
     free(r->flats); r->flats = NULL; r->nflats = 0;
+}
+
+/* ---------------- reusable first-party byte decoders ---------------- */
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62; /* accept base64url too */
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+size_t deobf_decode_base64(const char *src, size_t src_len, uint8_t *out, size_t out_cap) {
+    size_t i = 0, o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    if (!src || !out || out_cap == 0) return 0;
+    for (i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        int v;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        v = b64_val(c);
+        if (v < 0) return 0; /* strict: reject non-base64 noise */
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o < out_cap) out[o++] = (uint8_t)((acc >> bits) & 0xFFu);
+            else return o;
+        }
+    }
+    return o;
+}
+
+static int hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+size_t deobf_decode_hex(const char *src, size_t src_len, uint8_t *out, size_t out_cap) {
+    size_t i = 0, o = 0;
+    if (!src || !out || out_cap == 0) return 0;
+    if (src_len >= 2 && src[0] == '0' && (src[1] == 'x' || src[1] == 'X')) i = 2;
+    while (i < src_len) {
+        int hi, lo;
+        while (i < src_len && (src[i] == ' ' || src[i] == '\t' || src[i] == ':' || src[i] == '-')) i++;
+        if (i + 1 >= src_len) break;
+        hi = hex_nibble((unsigned char)src[i]);
+        lo = hex_nibble((unsigned char)src[i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        if (o < out_cap) out[o++] = (uint8_t)((hi << 4) | lo);
+        else return o;
+        i += 2;
+    }
+    return o;
+}
+
+size_t deobf_decode_url(const char *src, size_t src_len, uint8_t *out, size_t out_cap) {
+    size_t i = 0, o = 0;
+    if (!src || !out || out_cap == 0) return 0;
+    while (i < src_len && o < out_cap) {
+        if (src[i] == '%' && i + 2 < src_len) {
+            int hi = hex_nibble((unsigned char)src[i + 1]);
+            int lo = hex_nibble((unsigned char)src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out[o++] = (uint8_t)((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out[o++] = (uint8_t)src[i++];
+    }
+    return o;
+}
+
+void deobf_decode_xor(const uint8_t *src, size_t len, const uint8_t *key, size_t key_len, uint8_t *out) {
+    size_t i;
+    if (!src || !out || !key || key_len == 0) return;
+    for (i = 0; i < len; i++) out[i] = (uint8_t)(src[i] ^ key[i % key_len]);
+}
+
+void deobf_decode_add(const uint8_t *src, size_t len, uint8_t delta, uint8_t *out) {
+    size_t i;
+    if (!src || !out) return;
+    for (i = 0; i < len; i++) out[i] = (uint8_t)(src[i] - delta);
 }
