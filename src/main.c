@@ -6,6 +6,8 @@
      scalpel --triage [file]                           headless security triage report
      scalpel --decompile <func_or_va> [file]           headless structured pseudocode dump
      scalpel --report [file] [--session p]             export Markdown RE + multi-agent report
+     scalpel --swarm [file] [--session p] [--report-out p] [--chronicle-out p]
+                                                       run autonomous 8-phase RE swarm
      scalpel --write-demo p                            write synthetic demo ELF to p */
 #include "app.h"
 #include "scalpel_state.h"
@@ -134,7 +136,10 @@ static int dump_binary(BinaryFile *b) {
                    dr.nstrs, dr.nflats, dr.nhashes, resolved, junk, opaque, adbg, subst);
             for (k = 0; k < dr.nstrs && k < dlim; k++)
                 printf("  str[%s] off 0x%08zx key 0x%02x \"%s\"\n",
-                       dr.strs[k].kind == DEOBF_STR_STUB ? "XOR" : dr.strs[k].kind == DEOBF_STR_STACK ? "STK" : "RUN",
+                       dr.strs[k].kind == DEOBF_STR_STUB ? "XOR"
+                       : dr.strs[k].kind == DEOBF_STR_STACK ? "STK"
+                       : dr.strs[k].kind == DEOBF_STR_XOR_MULTI ? "MXR"
+                       : dr.strs[k].kind == DEOBF_STR_ADD ? "ADD" : "RUN",
                        dr.strs[k].off, dr.strs[k].key, dr.strs[k].text);
             for (k = 0; k < dr.nhashes && k < dlim; k++)
                 printf("  hash algo %d value 0x%08x -> %s\n", dr.hashes[k].algo, dr.hashes[k].hash,
@@ -180,7 +185,7 @@ static int dump_binary(BinaryFile *b) {
 
 static int usage_error(const char *arg) {
     fprintf(stderr, "scalpel: unexpected argument %s\n", arg);
-    fprintf(stderr, "usage: scalpel [--mcp | --mcp-http [port] | --dump | --triage | --decompile fn | --report | --write-demo path] [--session path] [--listen [port]] [file]\n");
+    fprintf(stderr, "usage: scalpel [--mcp | --mcp-http [port] | --dump | --triage | --swarm | --decompile fn | --report | --write-demo path] [--session path] [--report-out path] [--chronicle-out path] [--listen [port]] [file]\n");
     return 1;
 }
 
@@ -198,9 +203,12 @@ static bool init_headless_state(ScalpelState *sc, const char *path, const char *
 int main(int argc, char **argv) {
     const char *path = NULL;
     const char *session = NULL;
+    const char *report_out = NULL;
+    const char *chronicle_out = NULL;
     const char *decompile_target = NULL;
     const char *write_demo_path = NULL;
-    int mode = 0; /* 0 GUI, 1 dump, 2 mcp-stdio, 3 mcp-http, 4 triage, 5 decompile, 6 report, 7 write-demo */
+    int mode = 0; /* 0 GUI, 1 dump, 2 mcp-stdio, 3 mcp-http, 4 triage, 5 decompile, 6 report, 7 write-demo, 8 swarm */
+    bool json_out = false;
     int http_port = 7777;
     int listen_port = 0;
     int i;
@@ -214,6 +222,8 @@ int main(int argc, char **argv) {
                    "  scalpel --mcp-http [PORT] [file] [--session S]  multi-agent HTTP/SSE MCP + Chronicle server\n"
                    "  scalpel --dump [file]                           print headless binary analysis\n"
                    "  scalpel --triage [file]                         print automated security triage\n"
+                   "  scalpel --swarm [file] [--session S] [--report-out P] [--chronicle-out P]\n"
+                   "                                                  run full 8-phase autonomous RE swarm\n"
                    "  scalpel --decompile <func|va> [file]            print structured C-like pseudocode\n"
                    "  scalpel --report [file] [--session S]           export Markdown RE & Chronicle report\n"
                    "  scalpel --write-demo PATH                       write synthetic demo ELF and exit\n"
@@ -250,6 +260,17 @@ int main(int argc, char **argv) {
             }
             mode = 7;
             write_demo_path = argv[++i];
+        } else if (!strcmp(argv[i], "--swarm")) {
+            if (mode != 0) return usage_error(argv[i]);
+            mode = 8;
+        } else if (!strcmp(argv[i], "--json")) {
+            json_out = true;
+        } else if (!strcmp(argv[i], "--report-out")) {
+            if (i + 1 >= argc) return usage_error(argv[i]);
+            report_out = argv[++i];
+        } else if (!strcmp(argv[i], "--chronicle-out")) {
+            if (i + 1 >= argc) return usage_error(argv[i]);
+            chronicle_out = argv[++i];
         } else if (!strcmp(argv[i], "--session")) {
             if (i + 1 >= argc) return usage_error(argv[i]);
             session = argv[++i];
@@ -329,10 +350,14 @@ int main(int argc, char **argv) {
         intel_triage(&ic, &tr);
         printf("verdict:    %s\n", tr.verdict);
         printf("risk:       %d/100\n", tr.overall_risk);
-        printf("mitigations: NX=%s PIE=%s stripped=%s signed=%s packed=%s rwx=%d\n",
+        printf("mitigations: NX=%s PIE=%s Canary=%s RELRO=%s Fortify=%s CET=%s stripped=%s signed=%s packed=%s rwx=%d%s\n",
                tr.has_nx ? "yes" : "NO", tr.has_pie ? "yes" : "no",
+               tr.has_canary ? "yes" : "no",
+               tr.has_full_relro ? "full" : (tr.has_relro ? "part" : "no"),
+               tr.has_fortify ? "yes" : "no", tr.has_cet ? "yes" : "no",
                tr.is_stripped ? "yes" : "no", tr.is_signed ? "yes" : "no",
-               tr.likely_packed ? "YES" : "no", tr.rwx_sections);
+               tr.likely_packed ? "YES" : "no", tr.rwx_sections,
+               tr.entry_anomaly ? " ENTRY-ANOMALY" : "");
         printf("entropy:    avg %.2f max %.2f\n", tr.avg_entropy, tr.max_entropy);
         printf("top targets (%d):\n", tr.ntop_targets);
         for (i = 0; i < tr.ntop_targets; i++) {
@@ -387,6 +412,111 @@ int main(int argc, char **argv) {
             collab_export_report_md(&sc.collab, &sc.bin, &tr, &sc.deobf, sc.deobf_ran, md, 131072);
             fputs(md, stdout);
             free(md);
+        }
+        scalpel_free(&sc);
+        return 0;
+    }
+
+    if (mode == 8) {
+        ScalpelState sc;
+        IntelCtx ic;
+        BinaryTriage tr;
+        if (!init_headless_state(&sc, path, session)) return 1;
+        scalpel_swarm_run_all(&sc);
+        if (json_out) {
+            JsonBuf jb;
+            jb_init(&jb);
+            jb_obj_open(&jb);
+            jb_kv_str(&jb, "summary", sc.swarm.summary);
+            jb_kv_i64(&jb, "overall_risk", sc.swarm.overall_risk);
+            jb_kv_str(&jb, "fingerprint", sc.swarm.runtime_fp);
+            if (sc.swarm.import_hash[0]) jb_kv_str(&jb, "import_hash", sc.swarm.import_hash);
+            jb_kv_i64(&jb, "findings", sc.collab.nfindings);
+            jb_kv_i64(&jb, "verified", sc.swarm.verified_done);
+            jb_kv_i64(&jb, "chains", sc.swarm.chains_done);
+            jb_kv_i64(&jb, "keys", sc.swarm.keys_done);
+            jb_kv_i64(&jb, "crypto", sc.swarm.crypto_done);
+            jb_kv_i64(&jb, "magic", sc.swarm.magic_done);
+            jb_kv_i64(&jb, "locks", sc.swarm.locks_done);
+            jb_kv_i64(&jb, "iocs", sc.swarm.iocs_done);
+            jb_kv_i64(&jb, "decoded_iocs", sc.swarm.decoded_iocs_done);
+            jb_kv_i64(&jb, "b64", sc.swarm.b64_decoded_done);
+            jb_kv_i64(&jb, "carved", sc.swarm.embedded_done);
+            jb_kv_i64(&jb, "vulns", sc.swarm.vulns_done);
+            jb_kv_i64(&jb, "fmt_vulns", sc.swarm.fmt_vulns_done);
+            jb_kv_i64(&jb, "int_ovf", sc.swarm.int_ovf_done);
+            jb_kv_i64(&jb, "reachable", sc.swarm.reachable_done);
+            jb_kv_i64(&jb, "dynamic", sc.swarm.dynamic_done);
+            jb_kv_u64(&jb, "overlay_off", sc.swarm.overlay_off);
+            jb_kv_u64(&jb, "overlay_size", sc.swarm.overlay_size);
+            jb_key(&jb, "attack_chains"); jb_arr_open(&jb);
+            for (i = 0; i < sc.swarm.nchains; i++) {
+                jb_obj_open(&jb);
+                jb_kv_str(&jb, "name", sc.swarm.chains[i].name);
+                jb_kv_i64(&jb, "severity", sc.swarm.chains[i].severity);
+                jb_kv_i64(&jb, "confidence", sc.swarm.chains[i].confidence);
+                jb_kv_hex64(&jb, "anchor_va", sc.swarm.chains[i].anchor_va);
+                jb_kv_str(&jb, "evidence", sc.swarm.chains[i].evidence);
+                jb_obj_close(&jb);
+            }
+            jb_arr_close(&jb);
+            jb_kv_str(&jb, "chronicle_branch", sc.collab.chron.head_branch);
+            jb_kv_str(&jb, "chronicle_head", sc.collab.chron.head_commit);
+            jb_kv_i64(&jb, "chronicle_commits", sc.collab.chron.ncommits);
+            jb_obj_close(&jb);
+            fwrite(jb_str_data(&jb), 1, jb.len, stdout);
+            fputc('\n', stdout);
+            jb_free(&jb);
+        } else {
+            printf("swarm:       %s\n", sc.swarm.summary);
+            printf("fingerprint: %s\n", sc.swarm.runtime_fp);
+            if (sc.swarm.import_hash[0]) printf("imphash:     %s\n", sc.swarm.import_hash);
+            if (sc.swarm.overlay_size > 0)
+                printf("overlay:     %llu bytes @ 0x%llx\n",
+                       (unsigned long long)sc.swarm.overlay_size, (unsigned long long)sc.swarm.overlay_off);
+            printf("counts:      findings=%d verified=%d chains=%d keys=%d crypto=%d magic=%d locks=%d iocs=%d decoded_iocs=%d b64=%d carved=%d vulns=%d fmt=%d intovf=%d reachable=%d dyn=%d named=%d\n",
+                   sc.collab.nfindings, sc.swarm.verified_done, sc.swarm.chains_done,
+                   sc.swarm.keys_done, sc.swarm.crypto_done, sc.swarm.magic_done, sc.swarm.locks_done,
+                   sc.swarm.iocs_done, sc.swarm.decoded_iocs_done, sc.swarm.b64_decoded_done,
+                   sc.swarm.embedded_done, sc.swarm.vulns_done, sc.swarm.fmt_vulns_done, sc.swarm.int_ovf_done,
+                   sc.swarm.reachable_done, sc.swarm.dynamic_done, sc.swarm.renames_done);
+            if (sc.swarm.nchains > 0) {
+                printf("\nattack chains (%d):\n", sc.swarm.nchains);
+                for (i = 0; i < sc.swarm.nchains; i++)
+                    printf("  [S%d %d%%] %s @ 0x%llx - %s\n",
+                           sc.swarm.chains[i].severity, sc.swarm.chains[i].confidence,
+                           sc.swarm.chains[i].name, (unsigned long long)sc.swarm.chains[i].anchor_va,
+                           sc.swarm.chains[i].evidence);
+            }
+            printf("\nchronicle:   branch=%s head=%.12s commits=%d lamport=L%llu\n",
+                   sc.collab.chron.head_branch, sc.collab.chron.head_commit,
+                   sc.collab.chron.ncommits, (unsigned long long)sc.collab.chron.lamport);
+        }
+        if (sc.collab.session_path[0]) collab_session_save(&sc.collab);
+        if (chronicle_out && chronicle_out[0]) {
+            if (chron_save_file(&sc.collab.chron, chronicle_out))
+                printf("wrote chronicle bundle -> %s\n", chronicle_out);
+            else
+                fprintf(stderr, "scalpel --swarm: failed to write chronicle bundle %s\n", chronicle_out);
+        }
+        if (report_out && report_out[0]) {
+            char *md = (char *)malloc(131072);
+            if (md) {
+                FILE *rf;
+                size_t mn;
+                scalpel_intel_ctx(&sc, &ic);
+                intel_triage(&ic, &tr);
+                mn = collab_export_report_md(&sc.collab, &sc.bin, &tr, &sc.deobf, sc.deobf_ran, md, 131072);
+                rf = fopen(report_out, "wb");
+                if (rf) {
+                    fwrite(md, 1, mn, rf);
+                    fclose(rf);
+                    printf("wrote markdown report -> %s (%zu bytes)\n", report_out, mn);
+                } else {
+                    fprintf(stderr, "scalpel --swarm: failed to write report %s\n", report_out);
+                }
+                free(md);
+            }
         }
         scalpel_free(&sc);
         return 0;
