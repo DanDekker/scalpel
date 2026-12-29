@@ -218,20 +218,129 @@ Xref *analysis_xrefs(const BinaryFile *b, int *count) {
     free(tl.targets);
     return out;
 }
+/* ARM64 ADRP + ADD/LDR page fusion tracker for exact data/string xrefs. */
+typedef struct {
+    uint64_t page[32];
+    bool     valid[32];
+    size_t   last_off;
+    bool     have_last;
+} AdrpFuse;
+
+static bool a64_parse_u64(const char *s, uint64_t *out) {
+    char *end = NULL;
+    unsigned long long v;
+    if (!s) return false;
+    while (*s == ' ' || *s == '#') s++;
+    if (!*s) return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) v = strtoull(s, &end, 16);
+    else if (s[0] >= '0' && s[0] <= '9') v = strtoull(s, &end, 10);
+    else return false;
+    if (!end || end == s) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static int a64_reg_idx(const char *s) {
+    int n = 0;
+    if (!s || (s[0] != 'x' && s[0] != 'w') || s[1] < '0' || s[1] > '9') return -1;
+    n = s[1] - '0';
+    if (s[2] >= '0' && s[2] <= '9') {
+        n = n * 10 + (s[2] - '0');
+        if (s[3] >= '0' && s[3] <= '9') return -1;
+    }
+    return (n >= 0 && n <= 30) ? n : -1;
+}
+
+/* Returns true and writes *out_va when `ins` fuses with a prior ADRP in `af`. */
+static bool adrp_fuse_step(AdrpFuse *af, const BinaryFile *b, size_t off,
+                           const Insn *ins, uint64_t *out_va) {
+    int rd;
+    if (!af || !b || b->arch != ARCH_ARM64 || !ins) return false;
+    /* Reset across section jumps or non-contiguous gaps. */
+    if (!af->have_last || off < af->last_off || off - af->last_off > 16)
+        memset(af->valid, 0, sizeof af->valid);
+    af->last_off = off;
+    af->have_last = true;
+
+    if (!strcmp(ins->mnemonic, "ret") || !strcmp(ins->mnemonic, "b")) {
+        memset(af->valid, 0, sizeof af->valid);
+        return false;
+    }
+    if (!strcmp(ins->mnemonic, "adrp") && ins->has_target) {
+        rd = a64_reg_idx(ins->operands);
+        if (rd >= 0) {
+            af->page[rd] = ins->target;
+            af->valid[rd] = true;
+        }
+        return false;
+    }
+    if (!strcmp(ins->mnemonic, "add") && ins->operands[0] == 'x') {
+        const char *c1 = strstr(ins->operands, ", x");
+        const char *c2 = c1 ? strstr(c1 + 2, ", #") : NULL;
+        if (c1 && c2) {
+            int rs = a64_reg_idx(c1 + 2);
+            uint64_t imm = 0;
+            rd = a64_reg_idx(ins->operands);
+            if (rs >= 0 && af->valid[rs] && a64_parse_u64(c2 + 2, &imm)) {
+                uint64_t tgt = af->page[rs] + imm;
+                if (rd >= 0 && rd != rs) af->valid[rd] = false;
+                if (out_va) *out_va = tgt;
+                return tgt != 0;
+            }
+        }
+    }
+    if ((!strcmp(ins->mnemonic, "ldr") || !strcmp(ins->mnemonic, "ldrb") ||
+         !strcmp(ins->mnemonic, "ldrh") || !strcmp(ins->mnemonic, "ldrsw")) &&
+        strchr(ins->operands, '[')) {
+        const char *lb = strchr(ins->operands, '[');
+        const char *rb = strchr(lb, ']');
+        if (rb && lb[1] == 'x') {
+            int rs = a64_reg_idx(lb + 1);
+            const char *cm = strchr(lb, ',');
+            uint64_t imm = 0;
+            bool ok = true;
+            if (cm && cm < rb) ok = a64_parse_u64(cm + 1, &imm);
+            if (ok && rs >= 0 && af->valid[rs]) {
+                uint64_t tgt = af->page[rs] + imm;
+                rd = a64_reg_idx(ins->operands);
+                if (rd >= 0) af->valid[rd] = false;
+                if (out_va) *out_va = tgt;
+                return tgt != 0;
+            }
+        }
+    }
+    /* Invalidate cached page if an unrelated instruction writes to that register. */
+    if (!ins->is_branch) {
+        rd = a64_reg_idx(ins->operands);
+        if (rd >= 0 && strcmp(ins->mnemonic, "cmp") != 0 && strcmp(ins->mnemonic, "tst") != 0 &&
+            strcmp(ins->mnemonic, "str") != 0 && strcmp(ins->mnemonic, "strb") != 0 &&
+            strcmp(ins->mnemonic, "strh") != 0 && strcmp(ins->mnemonic, "cbz") != 0 &&
+            strcmp(ins->mnemonic, "cbnz") != 0)
+            af->valid[rd] = false;
+    }
+    return false;
+}
+
+typedef struct { TargetList tl; AdrpFuse af; } DataRefCtx;
 static void collect_data_target(const BinaryFile *b, size_t off, uint64_t va, const Insn *ins, void *ctx) {
-    TargetList *tl = (TargetList *)ctx;
-    (void)b; (void)off; (void)va;
-    if (ins->has_ref) target_push(tl, ins->ref); /* structural data ref */
-    else if (ins->has_target && !ins->is_branch) target_push(tl, ins->target); /* ARM64 adr/adrp/ldr-lit */
+    DataRefCtx *dc = (DataRefCtx *)ctx;
+    uint64_t fused = 0;
+    (void)va;
+    if (adrp_fuse_step(&dc->af, b, off, ins, &fused)) {
+        target_push(&dc->tl, fused);
+        return;
+    }
+    if (ins->has_ref) target_push(&dc->tl, ins->ref); /* structural data ref */
+    else if (ins->has_target && !ins->is_branch) target_push(&dc->tl, ins->target); /* ARM64 adr/adrp/ldr-lit */
 }
 Xref *analysis_data_xrefs(const BinaryFile *b, int *count) {
-    TargetList tl;
+    DataRefCtx dc;
     Xref *out;
     if (count) *count = 0;
-    memset(&tl, 0, sizeof tl);
-    sweep_exec(b, collect_data_target, &tl, 2000000);
-    out = tally_targets(tl.targets, tl.n, count);
-    free(tl.targets);
+    memset(&dc, 0, sizeof dc);
+    sweep_exec(b, collect_data_target, &dc, 2000000);
+    out = tally_targets(dc.tl.targets, dc.tl.n, count);
+    free(dc.tl.targets);
     return out;
 }
 int analysis_xref_count_for(const Xref *xrefs, int n, uint64_t target) {
@@ -261,7 +370,7 @@ int analysis_xref_count_in(const Xref *xrefs, int n, uint64_t base, uint64_t spa
 }
 
 /* ---- directed xref edges ---- */
-typedef struct { XrefEdge *e; int n, cap; } EdgeList;
+typedef struct { XrefEdge *e; int n, cap; AdrpFuse af; } EdgeList;
 static void edge_push(EdgeList *el, uint64_t from_va, size_t from_off, uint64_t to_va, int kind) {
     if (el->n >= 500000) return; /* cap for adversarial binaries */
     if (el->n >= el->cap) {
@@ -292,12 +401,14 @@ static bool insn_is_cond_branch(const Insn *ins) {
 }
 static void collect_edges(const BinaryFile *b, size_t off, uint64_t va, const Insn *ins, void *ctx) {
     EdgeList *el = (EdgeList *)ctx;
-    (void)b;
+    uint64_t fused = 0;
     if (ins->has_target && ins->is_branch) {
         int kind = ins->is_call ? XREF_CALL : (insn_is_cond_branch(ins) ? XREF_JCC : XREF_JMP);
         edge_push(el, va, off, ins->target, kind);
     }
-    if (ins->has_ref) {
+    if (adrp_fuse_step(&el->af, b, off, ins, &fused)) {
+        edge_push(el, va, off, fused, XREF_DATA);
+    } else if (ins->has_ref) {
         edge_push(el, va, off, ins->ref, XREF_DATA);
     } else if (ins->has_target && !ins->is_branch) {
         edge_push(el, va, off, ins->target, XREF_DATA);
@@ -339,6 +450,120 @@ int analysis_xrefs_from(const XrefEdge *edges, int n, uint64_t func_va, uint64_t
         }
     }
     return total;
+}
+
+static const BinFunction *find_func_for_path(const BinFunction *funcs, int nfuncs, uint64_t va) {
+    int lo = 0, hi = nfuncs - 1, ans = -1;
+    if (!funcs || nfuncs <= 0) return NULL;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (funcs[mid].addr <= va) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    if (ans < 0) return NULL;
+    if (va == funcs[ans].addr) return &funcs[ans];
+    if (funcs[ans].size && va - funcs[ans].addr < funcs[ans].size) return &funcs[ans];
+    return NULL;
+}
+
+int analysis_find_call_path(const XrefEdge *edges, int nedges,
+                            const BinFunction *funcs, int nfuncs,
+                            uint64_t start_va, uint64_t target_va,
+                            int max_depth, uint64_t *out_path, int max_hops) {
+    enum { BFS_CAP = 512 };
+    uint64_t qva[BFS_CAP];
+    int qpar[BFS_CAP];
+    int qdep[BFS_CAP];
+    int qh = 0, qt = 0, found = -1;
+    const BinFunction *sf, *tf;
+    uint64_t start_fn, target_fn;
+    if (!edges || nedges <= 0 || !funcs || nfuncs <= 0 || !out_path || max_hops <= 0) return 0;
+    if (max_depth < 1) max_depth = 1;
+    if (max_depth > 12) max_depth = 12;
+
+    sf = find_func_for_path(funcs, nfuncs, start_va);
+    tf = find_func_for_path(funcs, nfuncs, target_va);
+    start_fn = sf ? sf->addr : start_va;
+    target_fn = tf ? tf->addr : target_va;
+    if (!start_fn || !target_fn) return 0;
+    if (start_fn == target_fn) {
+        out_path[0] = start_fn;
+        return 1;
+    }
+
+    qva[qt] = start_fn; qpar[qt] = -1; qdep[qt] = 0; qt++;
+    while (qh < qt) {
+        uint64_t cur = qva[qh];
+        int d = qdep[qh];
+        const BinFunction *cf;
+        uint64_t csize;
+        int i;
+        if (d < max_depth) {
+            cf = find_func_for_path(funcs, nfuncs, cur);
+            csize = (cf && cf->size) ? cf->size : 0x400;
+            for (i = 0; i < nedges; i++) {
+                const XrefEdge *e = &edges[i];
+                uint64_t nxt;
+                const BinFunction *nf;
+                int k;
+                bool seen = false;
+                if (e->kind != XREF_CALL && e->kind != XREF_JMP) continue;
+                if (e->from_va < cur || e->from_va - cur >= csize) continue;
+                /* Ignore intra-function jumps (not tail calls). */
+                if (e->kind == XREF_JMP && e->to_va >= cur && e->to_va - cur < csize) continue;
+                nf = find_func_for_path(funcs, nfuncs, e->to_va);
+                nxt = nf ? nf->addr : e->to_va;
+                if (nxt == target_fn || e->to_va == target_va) {
+                    if (qt < BFS_CAP) {
+                        qva[qt] = nxt; qpar[qt] = qh; qdep[qt] = d + 1;
+                        found = qt++;
+                        break;
+                    }
+                }
+                for (k = 0; k < qt; k++) {
+                    if (qva[k] == nxt) { seen = true; break; }
+                }
+                if (!seen && qt < BFS_CAP) {
+                    qva[qt] = nxt; qpar[qt] = qh; qdep[qt] = d + 1; qt++;
+                }
+            }
+            if (found >= 0) break;
+        }
+        qh++;
+    }
+    if (found < 0) return 0;
+    {
+        uint64_t rev[64];
+        int nr = 0, cur = found, i, out_n;
+        while (cur >= 0 && nr < 64) {
+            rev[nr++] = qva[cur];
+            cur = qpar[cur];
+        }
+        out_n = nr < max_hops ? nr : max_hops;
+        for (i = 0; i < out_n; i++)
+            out_path[i] = rev[nr - 1 - i];
+        return out_n;
+    }
+}
+
+void analysis_format_call_path(const BinFunction *funcs, int nfuncs,
+                               const uint64_t *path, int npath,
+                               char *out, size_t cap) {
+    size_t pos = 0;
+    int i;
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!path || npath <= 0) return;
+    for (i = 0; i < npath && pos + 1 < cap; i++) {
+        const BinFunction *fn = find_func_for_path(funcs, nfuncs, path[i]);
+        int w;
+        if (fn && fn->addr == path[i] && fn->name[0])
+            w = snprintf(out + pos, cap - pos, "%s%s", i ? " -> " : "", fn->name);
+        else
+            w = snprintf(out + pos, cap - pos, "%ssub_%llx", i ? " -> " : "", (unsigned long long)path[i]);
+        if (w < 0) break;
+        pos += (size_t)w < cap - pos ? (size_t)w : cap - pos - 1;
+    }
 }
 
 /* ---- functions ---- */
@@ -413,14 +638,28 @@ static void scan_prologues(const BinaryFile *b, AddrList *out) {
         if (b->arch == ARCH_ARM64) {
             size_t skip = (size_t)((4u - ((uint32_t)s->vaddr & 3u)) & 3u); /* VA-aligned words only */
             for (i = start + skip; i + 3 < end; i += 4) {
-                if (arm64_prologue_stp(rd32_at(b, i)))
+                uint32_t w = rd32_at(b, i);
+                if (arm64_prologue_stp(w)) {
                     addr_push_src(out, s->vaddr + (uint64_t)(i - s->file_off), 3);
+                } else if ((w == 0xD503237Fu || w == 0xD503233Fu || w == 0xD503245Fu) &&
+                           i + 7 < end && arm64_prologue_stp(rd32_at(b, i + 4))) {
+                    /* pacibsp / paciasp / bti c followed by frame prologue */
+                    addr_push_src(out, s->vaddr + (uint64_t)(i - s->file_off), 3);
+                }
             }
             continue;
         }
         for (i = start; i + 3 < end; i++) {
-            if (b->data[i] == 0x55 && b->data[i + 1] == 0x48 && b->data[i + 2] == 0x89 && b->data[i + 3] == 0xE5)
+            if (b->data[i] == 0xF3 && b->data[i + 1] == 0x0F && b->data[i + 2] == 0x1E &&
+                b->data[i + 3] == 0xFA && i + 7 < end &&
+                b->data[i + 4] == 0x55 && b->data[i + 5] == 0x48 &&
+                b->data[i + 6] == 0x89 && b->data[i + 7] == 0xE5) {
+                /* endbr64 ; push rbp ; mov rbp, rsp */
                 addr_push_src(out, s->vaddr + (uint64_t)(i - s->file_off), 3);
+                i += 7;
+            } else if (b->data[i] == 0x55 && b->data[i + 1] == 0x48 && b->data[i + 2] == 0x89 && b->data[i + 3] == 0xE5) {
+                addr_push_src(out, s->vaddr + (uint64_t)(i - s->file_off), 3);
+            }
         }
     }
 }

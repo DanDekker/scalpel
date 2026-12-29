@@ -86,6 +86,18 @@ int analysis_xrefs_to(const XrefEdge *edges, int n, uint64_t base, uint64_t span
    Returns total matches (copies up to `max_out`). */
 int analysis_xrefs_from(const XrefEdge *edges, int n, uint64_t func_va, uint64_t func_size,
                         XrefEdge *out, int max_out);
+/* Shortest call/tail-jump path from `start_va` (function VA or inside one) to
+   `target_va` using BFS over XREF_CALL/XREF_JMP edges. Writes ordered function
+   VAs [start_func, ..., target_func] into `out_path` (up to `max_hops`).
+   Returns node count (>= 1 when found, 0 if unreachable or invalid). */
+int analysis_find_call_path(const XrefEdge *edges, int nedges,
+                            const BinFunction *funcs, int nfuncs,
+                            uint64_t start_va, uint64_t target_va,
+                            int max_depth, uint64_t *out_path, int max_hops);
+/* Format a call path array as "fn1 -> fn2 -> fn3" using symbol/func names. */
+void analysis_format_call_path(const BinFunction *funcs, int nfuncs,
+                               const uint64_t *path, int npath,
+                               char *out, size_t cap);
 /* Linear-sweep instruction index over executable sections, sorted by
    file offset, capped at 262144 entries. Caller frees. */
 InsnIdx *analysis_insn_index(const BinaryFile *b, int *count);
