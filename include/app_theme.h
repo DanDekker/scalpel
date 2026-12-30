@@ -80,14 +80,14 @@ static inline Theme theme_default(void) {
     t.fill_primary_active = color_rgb(64, 130, 240);
     t.accent       = color_rgb(84, 150, 255);
     t.accent_hover = color_rgb(110, 170, 255);
-    t.accent_soft  = color_rgba(84, 150, 255, 52);
+    t.accent_soft  = color_rgba(84, 150, 255, 34);
     t.on_accent    = color_rgb(255, 255, 255);
     t.danger = color_rgb(242, 109, 109);
     t.warn   = color_rgb(245, 178, 66);
     t.ok     = color_rgb(74, 205, 140);
     t.track  = color_gray(29); /* == border: one tone for lines and tracks */
     t.thumb  = color_gray(242);
-    t.selection = color_rgba(84, 150, 255, 64); /* accent wash */
+    t.selection = color_rgba(84, 150, 255, 44); /* accent wash */
     /* metrics on a 4px grid only - every pad/gap/height is a
        multiple of 4, so rows and columns always land aligned */
     t.radius = 10; t.radius_sm = 8; t.border_width = 1;
@@ -123,14 +123,14 @@ static inline Theme theme_light(void) {
     t.fill_primary_active = color_rgb(29, 78, 216);
     t.accent       = color_rgb(37, 99, 235);
     t.accent_hover = color_rgb(59, 130, 246);
-    t.accent_soft  = color_rgba(37, 99, 235, 36);
+    t.accent_soft  = color_rgba(37, 99, 235, 24);
     t.on_accent    = color_rgb(255, 255, 255);
     t.danger = color_rgb(200, 45, 40);
     t.warn   = color_rgb(176, 116, 8);
     t.ok     = color_rgb(18, 130, 74);
     t.track  = color_rgb(218, 212, 199); /* == border */
     t.thumb  = color_gray(17);
-    t.selection = color_rgba(37, 99, 235, 44); /* accent wash */
+    t.selection = color_rgba(37, 99, 235, 30); /* accent wash */
     return t;
 }
 

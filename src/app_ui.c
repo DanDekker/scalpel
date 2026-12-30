@@ -1131,17 +1131,16 @@ bool ui_button_primary(Ui *ui, const char *label) {
     return ui_button_base(ui, label, ui->th->fill_primary, ui->th->fill_primary, ui->th->on_accent);
 }
 bool ui_button_ghost(Ui *ui, const char *label) {
-    Color none = color_rgba(0, 0, 0, 0);
-    /* draw over transparent: use canvas-colored fill then border */
     uint32_t id = ui_get_id(ui, label);
     int sc = ui->th->font_scale;
     float w = (float)gfx_text_width(label, sc) + (float)ui->th->pad_md * 2;
     Rect r = ui_alloc(ui, w, (float)ui->th->control_h);
     bool over = ui_interact(ui, id, r);
-    Color fill = over ? ui->th->bg_hover : ui->th->bg_canvas;
-    gfx_fill_rounded(ui->gfx, r, fill, ui->th->border_strong, ui->th->radius);
-    gfx_text_rect(ui->gfx, r, label, ui->th->text_primary, sc, 1);
-    (void)none;
+    bool down = ui->active == id && over;
+    Color fill = down ? ui->th->bg_active : (over ? ui->th->bg_hover : color_rgba(0, 0, 0, 0));
+    Color tc = (over || down) ? ui->th->text_primary : ui->th->text_secondary;
+    if (fill.a) gfx_fill_rounded(ui->gfx, r, fill, color_rgba(0, 0, 0, 0), ui->th->radius);
+    gfx_text_rect(ui->gfx, rect_make(r.x, r.y + (down ? 1 : 0), r.w, r.h), label, tc, sc, 1);
     return ui_clicked(ui, id, r);
 }
 
