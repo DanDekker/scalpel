@@ -92,18 +92,20 @@ static void draw_swarm_and_tasks(App *app, Rect body) {
             const CollabAgent *a = &h->agents[i];
             Rect rr = rect_make(x, y, w, AROW_H - 1);
             bool hov = amouse(ui, rr);
-            Color sc_col = a->status == AGENT_WORKING ? th->accent
-                         : a->status == AGENT_ACTIVE ? th->ok
-                         : a->status == AGENT_BLOCKED ? th->danger : th->text_muted;
+            Color dot_col = a->status == AGENT_WORKING ? th->accent
+                          : a->status == AGENT_ACTIVE ? th->ok
+                          : a->status == AGENT_BLOCKED ? th->danger : th->text_disabled;
             if (hov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, "Click to jump to this agent's current focus address");
                 gfx_fill_rounded(g, rr, th->bg_hover, color_rgba(0,0,0,0), 4);
             }
-            snprintf(line, sizeof line, "[%-7s] %-14s (%s)  @0x%llx  ops:%d",
-                     collab_agent_status_name(a->status), a->name, a->role,
+            gfx_fill_rounded(g, rect_make(rr.x + 4, rr.y + 7, 5, 5), dot_col, color_rgba(0,0,0,0), 3);
+            snprintf(line, sizeof line, "%-14s (%s)  0x%llx  %d ops",
+                     a->name, a->role,
                      (unsigned long long)a->focus_va, a->actions);
-            atext(g, rect_make(rr.x + 4, rr.y, rr.w - 8, rr.h), line, hov ? th->text_primary : sc_col, 0, 1);
+            atext(g, rect_make(rr.x + 14, rr.y, rr.w - 18, rr.h), line,
+                  hov ? th->text_primary : th->text_secondary, 0, 1);
             if (hov && ui->input.pressed && a->focus_va) {
                 scalpel_goto_va(sc, a->focus_va);
                 app->page = PAGE_WORKSPACE;
@@ -225,23 +227,26 @@ static void draw_swarm_and_tasks(App *app, Rect body) {
             Color tc = t->status == TASK_DONE ? th->ok
                      : t->status == TASK_IN_PROGRESS ? th->accent
                      : t->status == TASK_BLOCKED ? th->danger
-                     : t->priority >= 3 ? th->warn : th->text_secondary;
+                     : t->priority >= 3 ? th->warn : th->text_disabled;
             if (hov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, "Click to jump to task target in Intelligence view");
                 gfx_fill_rounded(g, rr, th->bg_hover, color_rgba(0,0,0,0), 4);
             }
-            snprintf(line, sizeof line, "#%d [P%d %-6s] %-26s  @%s  0x%llx",
-                     t->id, t->priority, collab_task_status_name(t->status), t->title,
+            gfx_fill_rounded(g, rect_make(rr.x + 4, rr.y + 7, 5, 5), tc, color_rgba(0,0,0,0), 3);
+            snprintf(line, sizeof line, "%s", t->title);
+            atext(g, rect_make(rr.x + 14, rr.y, rr.w - 150, rr.h), line,
+                  t->status == TASK_DONE ? th->text_muted : (hov ? th->text_primary : th->text_secondary), 0, 1);
+            snprintf(line, sizeof line, "%s  0x%llx",
                      t->assignee[0] ? t->assignee : "open", (unsigned long long)t->target_va);
-            atext(g, rect_make(rr.x + 4, rr.y, rr.w - 8, rr.h), line, hov ? th->text_primary : tc, 0, 1);
+            atext(g, rect_make(rr.x + rr.w - 134, rr.y, 128, rr.h), line, th->text_muted, 2, 1);
             if (hov && ui->input.pressed && t->target_va) {
                 scalpel_goto_va(sc, t->target_va);
                 app->page = PAGE_INTEL;
             }
-            gfx_fill_rounded(g, btn, bhov ? th->bg_active : th->bg_panel, th->border, 4);
+            if (bhov) gfx_fill_rounded(g, btn, th->bg_hover, color_rgba(0,0,0,0), 4);
             atext(g, btn, t->status == TASK_DONE ? "Reopen" : "Done",
-                  t->status == TASK_DONE ? th->text_muted : th->ok, 1, 1);
+                  bhov ? th->text_primary : th->text_muted, 1, 1);
             if (bhov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, t->status == TASK_DONE ? "Reopen task" : "Mark task complete");
@@ -294,39 +299,37 @@ static void draw_findings_and_feed(App *app, Rect body) {
             Rect vb = rect_make(list_r.x + list_r.w - 110, ry + 6, 52, 22);
             Rect rb = rect_make(list_r.x + list_r.w - 54, ry + 6, 52, 22);
             bool hov = amouse(ui, rr), vhov = amouse(ui, vb), rhov = amouse(ui, rb);
-            Color fc = f->status == FINDING_VERIFIED ? th->ok
-                     : f->status == FINDING_REJECTED ? th->text_disabled
-                     : !strcmp(f->category, "chain") ? th->danger
-                     : !strcmp(f->category, "crypto") ? th->accent
-                     : !strcmp(f->category, "lock") ? th->warn
-                     : !strcmp(f->category, "dynamic") ? th->ok
-                     : f->severity >= 3 ? th->danger : th->warn;
-            gfx_fill_rounded(g, rr, hov ? th->bg_hover : th->bg_panel, th->border, 5);
+            Color dot_col = f->status == FINDING_REJECTED ? th->text_disabled
+                          : f->status == FINDING_VERIFIED ? th->ok
+                          : f->severity >= 3 ? th->danger
+                          : f->severity == 2 ? th->warn : th->text_muted;
             if (hov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, "Click to jump to finding address in Workspace");
+                gfx_fill_rounded(g, rr, th->bg_hover, color_rgba(0,0,0,0), 4);
             }
-            snprintf(line, sizeof line, "#%d [%s | %s | %d%%] %s",
-                     f->id, collab_severity_name(f->severity),
-                     collab_finding_status_name(f->status), f->confidence, f->title);
-            atext(g, rect_make(rr.x + 6, rr.y + 2, rr.w - 12, 16), line, fc, 0, 1);
-            snprintf(line, sizeof line, "0x%llx (%s) by %s%s%s",
-                     (unsigned long long)f->va, f->category, f->author,
-                     f->reviewed_by[0] ? "  reviewed:" : "", f->reviewed_by);
-            atext(g, rect_make(rr.x + 6, rr.y + 18, rr.w - 12, 15), line, th->text_muted, 0, 1);
+            gfx_fill_rounded(g, rect_make(rr.x + 4, rr.y + 8, 5, 5), dot_col, color_rgba(0,0,0,0), 3);
+            atext(g, rect_make(rr.x + 14, rr.y + 2, rr.w - 18, 16), f->title,
+                  f->status == FINDING_REJECTED ? th->text_disabled : th->text_primary, 0, 1);
+            snprintf(line, sizeof line, "0x%llx  %s  %d%%  %s%s%s",
+                     (unsigned long long)f->va, f->category, f->confidence, f->author,
+                     f->reviewed_by[0] ? "  /" : "", f->reviewed_by);
+            atext(g, rect_make(rr.x + 14, rr.y + 18, rr.w - 18, 15), line, th->text_muted, 0, 1);
+            if (!hov && row + 1 < visible && sc->findings_scroll + row + 1 < h->nfindings)
+                gfx_fill_rect(g, rect_make(rr.x + 14, ry + 38, list_r.w - 18, 1), th->border);
             if (hov && ui->input.pressed && f->va) {
                 scalpel_goto_va(sc, f->va);
                 app->page = PAGE_WORKSPACE;
             }
-            gfx_fill_rounded(g, vb, vhov ? th->bg_active : th->bg_panel, th->border, 4);
-            atext(g, vb, "Verify", th->ok, 1, 1);
+            if (vhov) gfx_fill_rounded(g, vb, th->bg_hover, color_rgba(0,0,0,0), 4);
+            atext(g, vb, "Verify", vhov ? th->ok : th->text_muted, 1, 1);
             if (vhov) { ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND); ui_tooltip(ui, "Peer-verify this finding (95% confidence)"); }
             if (vhov && ui->input.pressed) {
                 collab_finding_review(h, f->id, "human", FINDING_VERIFIED, 95, "verified in GUI", NULL, 0);
                 if (h->session_path[0]) collab_session_save(h);
             }
-            gfx_fill_rounded(g, rb, rhov ? th->bg_active : th->bg_panel, th->border, 4);
-            atext(g, rb, "Reject", th->danger, 1, 1);
+            if (rhov) gfx_fill_rounded(g, rb, th->bg_hover, color_rgba(0,0,0,0), 4);
+            atext(g, rb, "Reject", rhov ? th->danger : th->text_muted, 1, 1);
             if (rhov) { ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND); ui_tooltip(ui, "Reject this finding as false positive"); }
             if (rhov && ui->input.pressed) {
                 collab_finding_review(h, f->id, "human", FINDING_REJECTED, 10, "rejected in GUI", NULL, 0);
@@ -355,16 +358,18 @@ static void draw_findings_and_feed(App *app, Rect body) {
             const CollabMsg *m = &h->msgs[i];
             Rect mr = rect_make(x, y, w, 31);
             bool hov = amouse(ui, mr);
-            gfx_fill_rounded(g, mr, hov ? th->bg_hover : th->bg_panel, th->border, 4);
+            if (hov) gfx_fill_rounded(g, mr, th->bg_hover, color_rgba(0,0,0,0), 4);
             if (hov && m->ref_va) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, "Click to jump to referenced address in Workspace");
             }
-            snprintf(line, sizeof line, "#%d [%s] %s -> %s%s",
-                     m->seq, m->topic, m->from, m->to, m->ref_va ? " (@VA)" : "");
+            snprintf(line, sizeof line, "%s -> %s  %s%s",
+                     m->from, m->to, m->topic, m->ref_va ? "  @VA" : "");
             atext(g, rect_make(mr.x + 6, mr.y + 1, mr.w - 12, 14), line,
                   !strcmp(m->from, "human") ? th->accent : th->text_muted, 0, 1);
-            atext(g, rect_make(mr.x + 6, mr.y + 15, mr.w - 12, 14), m->body, th->text_primary, 0, 1);
+            atext(g, rect_make(mr.x + 6, mr.y + 15, mr.w - 12, 14), m->body, th->text_secondary, 0, 1);
+            if (!hov && i + 1 < h->nmsgs)
+                gfx_fill_rect(g, rect_make(mr.x + 6, mr.y + mr.h + 1, mr.w - 12, 1), th->border);
             if (hov && ui->input.pressed && m->ref_va) {
                 scalpel_goto_va(sc, m->ref_va);
                 app->page = PAGE_WORKSPACE;
@@ -612,8 +617,8 @@ static void draw_chronicle_view(App *app, Rect body) {
                                  nc, color_rgba(0,0,0,0), 4);
             }
 
-            gfx_fill_rounded(g, rr, is_head ? th->accent_soft : (hov ? th->bg_hover : th->bg_panel),
-                             is_head ? th->accent : th->border, 5);
+            if (is_head) gfx_fill_rounded(g, rr, th->bg_active, color_rgba(0,0,0,0), 5);
+            else if (hov) gfx_fill_rounded(g, rr, th->bg_hover, color_rgba(0,0,0,0), 5);
             if (hov) {
                 char ctip[160];
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
@@ -623,17 +628,17 @@ static void draw_chronicle_view(App *app, Rect body) {
                     snprintf(ctip, sizeof ctip, "Click to time-travel checkout %.10s (L%llu)", c->id, (unsigned long long)c->lamport);
                 ui_tooltip(ui, ctip);
             }
-            snprintf(line, sizeof line, "%s%.10s  L%llu  [%s]%s  %s (%s)  -  %s",
-                     is_head ? "HEAD " : "", c->id, (unsigned long long)c->lamport,
-                     c->branch, is_merge ? " [MERGE]" : "",
-                     c->author, c->role, c->message);
+            snprintf(line, sizeof line, "%s%.10s  %s%s  %s",
+                     is_head ? "HEAD  " : "", c->id,
+                     c->branch, is_merge ? " (merge)" : "", c->message);
             atext(g, rect_make(rr.x + 6, rr.y + 2, rr.w - 12, 16), line,
-                  is_head ? th->accent : th->text_primary, 0, 1);
-            snprintf(line, sizeof line, "patches:%d  renames:%d  comments:%d  findings:%d  tasks:%d%s%.8s",
-                     c->snap.npatches, c->snap.nrenames, c->snap.ncomments,
-                     c->snap.nfindings, c->snap.ntasks,
-                     c->parent1[0] ? "  parent:" : "  (genesis)", c->parent1);
+                  is_head ? th->text_primary : th->text_secondary, 0, 1);
+            snprintf(line, sizeof line, "L%llu  %s  %d patches, %d renames, %d findings",
+                     (unsigned long long)c->lamport, c->author,
+                     c->snap.npatches, c->snap.nrenames, c->snap.nfindings);
             atext(g, rect_make(rr.x + 6, rr.y + 17, rr.w - 12, 14), line, th->text_muted, 0, 1);
+            if (!is_head && !hov && row + 1 < visible && sc->chron_scroll + row + 1 < nlog)
+                gfx_fill_rect(g, rect_make(rr.x + 6, rr.y + rr.h + 1, rr.w - 12, 1), th->border);
             if (hov && ui->input.pressed && !is_head) {
                 char err[128];
                 if (!scalpel_chronicle_checkout(sc, c->id, err, sizeof err))
@@ -654,23 +659,19 @@ void scalpel_draw_agents(App *app, Rect area) {
 
     atext(g, rect_make(area.x + 14, area.y + 8, 360, 20), "Autonomous Swarm & Chronicle", th->text_primary, 0, 2);
     if (app->mcp_srv) {
-        snprintf(hdr, sizeof hdr, "MCP LIVE http://127.0.0.1:%d/mcp  |  %s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d Chains:%d B64:%d  |  Chron:%s (%d)",
+        snprintf(hdr, sizeof hdr, "MCP :%d  %s (%d)  %d agents  %d findings%s%s",
                  mcp_http_port(app->mcp_srv),
-                 sc->swarm.runtime_fp[0] ? sc->swarm.runtime_fp : "-",
-                 sc->swarm.keys_done, sc->swarm.crypto_done, sc->swarm.locks_done, sc->swarm.dynamic_done,
-                 sc->swarm.chains_done, sc->swarm.b64_decoded_done,
                  sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
-                 sc->collab.chron.ncommits);
+                 sc->collab.chron.ncommits, sc->collab.nagents, sc->collab.nfindings,
+                 sc->swarm.runtime_fp[0] ? "  " : "", sc->swarm.runtime_fp);
     } else {
-        snprintf(hdr, sizeof hdr, "%s  |  Keys:%d Crypto:%d Locks:%d Dyn:%d Chains:%d B64:%d Reach:%d  |  Chron:%s (%d)  |  %d agents",
-                 sc->swarm.runtime_fp[0] ? sc->swarm.runtime_fp : "-",
-                 sc->swarm.keys_done, sc->swarm.crypto_done, sc->swarm.locks_done, sc->swarm.dynamic_done,
-                 sc->swarm.chains_done, sc->swarm.b64_decoded_done, sc->swarm.reachable_done,
+        snprintf(hdr, sizeof hdr, "%s (%d)  %d agents  %d findings%s%s",
                  sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
-                 sc->collab.chron.ncommits, sc->collab.nagents);
+                 sc->collab.chron.ncommits, sc->collab.nagents, sc->collab.nfindings,
+                 sc->swarm.runtime_fp[0] ? "  " : "", sc->swarm.runtime_fp);
     }
     atext(g, rect_make(area.x + 14, area.y + 30, area.w - 28, 15), hdr,
-          app->mcp_srv ? th->ok : th->text_muted, 0, 1);
+          th->text_muted, 0, 1);
 
     /* Top bar: Autonomous Swarm + Subviews + MCP + Report */
     ui_set_area(ui, rect_make(area.x + 14, area.y + 50, area.w - 28, 30));
@@ -678,18 +679,18 @@ void scalpel_draw_agents(App *app, Rect area) {
     {
         bool active = (sc->swarm.phase != SWARM_IDLE && sc->swarm.phase != SWARM_DONE);
         const char *slbl = active ? (sc->swarm.paused ? "Resume Swarm" : "Pause Swarm") : "Re-run Swarm";
-        if (ui_button_primary(ui, slbl)) {
+        if (ui_button(ui, slbl)) {
             if (active) sc->swarm.paused = !sc->swarm.paused;
             else scalpel_swarm_restart(sc);
         }
         if (ui->hot == ui_get_id(ui, slbl))
             ui_tooltip(ui, "Control the 8-phase autonomous RE swarm (Scout, Hunter, Deobf, Correlator, Reverser, Emulator, Synthesizer, Auditor)");
     }
-    if ((sc->agents_subtab == 0 ? ui_button_primary : ui_button)(ui, "Swarm & Tasks")) sc->agents_subtab = 0;
+    if ((sc->agents_subtab == 0 ? ui_button_primary : ui_button_ghost)(ui, "Swarm & Tasks")) sc->agents_subtab = 0;
     if (ui->hot == ui_get_id(ui, "Swarm & Tasks")) ui_tooltip(ui, "Connected agents, region locks, and shared task board");
-    if ((sc->agents_subtab == 1 ? ui_button_primary : ui_button)(ui, "Findings & Feed")) sc->agents_subtab = 1;
+    if ((sc->agents_subtab == 1 ? ui_button_primary : ui_button_ghost)(ui, "Findings & Feed")) sc->agents_subtab = 1;
     if (ui->hot == ui_get_id(ui, "Findings & Feed")) ui_tooltip(ui, "All discovered keys, crypto, locks, IOCs, dynamic traces, and live agent feed");
-    if ((sc->agents_subtab == 2 ? ui_button_primary : ui_button)(ui, "Chronicle VCS")) sc->agents_subtab = 2;
+    if ((sc->agents_subtab == 2 ? ui_button_primary : ui_button_ghost)(ui, "Chronicle VCS")) sc->agents_subtab = 2;
     if (ui->hot == ui_get_id(ui, "Chronicle VCS")) ui_tooltip(ui, "Spacetime version control: timelines, commit DAG, time-travel, 3-way merge");
     {
         const char *mlbl = app->mcp_srv ? "Stop MCP" : "Start MCP";
