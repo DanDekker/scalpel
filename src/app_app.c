@@ -846,7 +846,7 @@ static void draw_toolbar_workspace(App *app, float y, float h) {
                   "File path", &app->open_path_invalid);
     if (app->open_path_invalid && ui->focused == path_id)
         scalpel_set_status(sc, "Use one path under 512 bytes.");
-    if (ui_button_primary(ui, "Open") || (ui->input.enter && ui->focused == path_id)) {
+    if (ui_button(ui, "Open") || (ui->input.enter && ui->focused == path_id)) {
         if (sc->path_buf[0] && !app->open_path_invalid) {
             app_request_change(app, CHANGE_OPEN, sc->path_buf, PAGE_WORKSPACE);
             ui->focused = 0;
@@ -901,42 +901,43 @@ static void draw_toolbar_plain(App *app, float y, float h) {
         const char *raw = sc->is_demo ? "demo" : sc->bin.path;
         const char *sl = strrchr(raw, '/');
         const char *base = sl ? sl + 1 : raw;
-        snprintf(left, sizeof left, "%s  -  %s / %s",
+        snprintf(left, sizeof left, "%s  %s/%s",
                  base[0] ? base : raw, binary_format_name(sc->bin.format), binary_arch_name(sc->bin.arch));
     } else {
-        snprintf(left, sizeof left, "Drop any binary anywhere to start");
+        snprintf(left, sizeof left, "Drop any binary to start");
     }
-    home_text(g, rect_make(14, y, left_w, h), left, th->text_primary, 1, 0);
+    home_text(g, rect_make(14, y, left_w, h), left, th->text_secondary, 1, 0);
 
     if (mid_w > 160.0f && sc->loaded) {
-        float bar_y = y + h - 10.0f;
-        Color bar_col = active ? (sw->paused ? th->warn : th->accent) : th->ok;
-        if (active)
-            snprintf(mid, sizeof mid, "%s  (%d%%)  %s",
+        if (active) {
+            float bar_y = y + h - 9.0f;
+            Color bar_col = sw->paused ? th->warn : th->accent;
+            snprintf(mid, sizeof mid, "%s  %d%%  %s",
                      sw->paused ? "Paused" : scalpel_swarm_phase_name(sw->phase),
                      (int)(prog * 100.0f), sw->activity);
-        else
-            snprintf(mid, sizeof mid, "Swarm ready  -  %s",
-                     sw->summary[0] ? sw->summary : "drop another binary anytime");
-        home_text(g, rect_make(mid_x, y + 4, mid_w, 18), mid,
-                  active ? th->accent : th->text_secondary, 1, 0);
-        gfx_fill_rounded(g, rect_make(mid_x, bar_y, mid_w, 4), th->track, color_rgba(0,0,0,0), 2);
-        if (prog > 0.01f)
-            gfx_fill_rounded(g, rect_make(mid_x, bar_y, mid_w * prog, 4), bar_col, color_rgba(0,0,0,0), 2);
+            home_text(g, rect_make(mid_x, y + 5, mid_w, 18), mid, th->text_secondary, 1, 0);
+            gfx_fill_rounded(g, rect_make(mid_x, bar_y, mid_w, 3), th->track, color_rgba(0,0,0,0), 2);
+            if (prog > 0.01f)
+                gfx_fill_rounded(g, rect_make(mid_x, bar_y, mid_w * prog, 3), bar_col, color_rgba(0,0,0,0), 2);
+        } else {
+            snprintf(mid, sizeof mid, "%s",
+                     sw->summary[0] ? sw->summary : "Ready");
+            home_text(g, rect_make(mid_x, y, mid_w, h), mid, th->text_muted, 1, 0);
+        }
     }
 
     ui_set_area(ui, rect_make((float)app->win_w - right_w - 8.0f, y + (h - 28.0f) / 2.0f, right_w, 28.0f));
     ui_push_id(ui, "mission-bar");
     if (active) {
         const char *pl = sw->paused ? "Resume" : "Pause";
-        if (ui_button(ui, pl)) sc->swarm.paused = !sc->swarm.paused;
+        if (ui_button_ghost(ui, pl)) sc->swarm.paused = !sc->swarm.paused;
         if (ui->hot == ui_get_id(ui, pl)) ui_tooltip(ui, sw->paused ? "Resume autonomous agent swarm" : "Pause autonomous agent swarm");
     } else if (sc->loaded) {
-        if (ui_button(ui, "Re-scan")) scalpel_swarm_restart(sc);
-        if (ui->hot == ui_get_id(ui, "Re-scan")) ui_tooltip(ui, "Re-run all 6 autonomous agents on this binary");
+        if (ui_button_ghost(ui, "Re-scan")) scalpel_swarm_restart(sc);
+        if (ui->hot == ui_get_id(ui, "Re-scan")) ui_tooltip(ui, "Re-run all 8 autonomous swarm phases on this binary");
     }
     if (app->page != PAGE_WORKSPACE) {
-        if (ui_button_primary(ui, "Inspect")) app->page = PAGE_WORKSPACE;
+        if (ui_button(ui, "Inspect")) app->page = PAGE_WORKSPACE;
         if (ui->hot == ui_get_id(ui, "Inspect")) ui_tooltip(ui, "Return to Disassembly, Hex & Live Discoveries (1)");
     }
     ui_pop_id(ui);
@@ -966,23 +967,30 @@ static void draw_statusbar(App *app) {
             Insn ins;
             disasm_at_off(&sc->bin, sc->cursor, &ins);
             if (!sec || !(sec->flags & BIN_SEC_ALLOC)) va = 0; /* file-only sections have no VA */
-            if (va) snprintf(center, sizeof center, "off 0x%08zx VA 0x%llx [%s] %s | patches %d | entropy %.2f",
-                     sc->cursor, (unsigned long long)va,
-                     sec && sec->name[0] ? sec->name : "-",
-                     ins.text, sc->npatch, sc->entropy.avg);
-            else snprintf(center, sizeof center, "off 0x%08zx VA -- [%s] %s | patches %d | entropy %.2f",
-                     sc->cursor, sec && sec->name[0] ? sec->name : "-",
-                     ins.text, sc->npatch, sc->entropy.avg);
+            if (va) {
+                if (sc->npatch > 0)
+                    snprintf(center, sizeof center, "0x%llx  %s  %s  (%d patch%s, H %.2f)",
+                             (unsigned long long)va, sec && sec->name[0] ? sec->name : "-",
+                             ins.text, sc->npatch, sc->npatch == 1 ? "" : "es", sc->entropy.avg);
+                else
+                    snprintf(center, sizeof center, "0x%llx  %s  %s  (H %.2f)",
+                             (unsigned long long)va, sec && sec->name[0] ? sec->name : "-",
+                             ins.text, sc->entropy.avg);
+            } else {
+                snprintf(center, sizeof center, "off 0x%zx  %s  %s  (H %.2f)",
+                         sc->cursor, sec && sec->name[0] ? sec->name : "-",
+                         ins.text, sc->entropy.avg);
+            }
         }
         if (sc->dirty)
             snprintf(right, sizeof right, "%d unsaved byte%s", sc->nunsaved, sc->nunsaved == 1 ? "" : "s");
         else if (app->mcp_srv)
-            snprintf(right, sizeof right, "MCP :%d | %s (%d)",
+            snprintf(right, sizeof right, "MCP :%d  %s (%d)",
                      mcp_http_port(app->mcp_srv),
                      sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
                      sc->collab.chron.ncommits);
         else
-            snprintf(right, sizeof right, "Chronicle: %s (%d)",
+            snprintf(right, sizeof right, "%s (%d)",
                      sc->collab.chron.head_branch[0] ? sc->collab.chron.head_branch : "detached",
                      sc->collab.chron.ncommits);
     } else {
@@ -1100,9 +1108,10 @@ static void draw_shell(App *app) {
                 bool hov = menu_hit(app, pr);
                 if (px + tw > (float)app->win_w - 220) break;
                 if (hov) { app->ui.hot = 1; ui_set_cursor(ui, UI_CUR_HAND); ui_tooltip(ui, TABS[ti].tip); }
-                if (active) gfx_fill_rounded(g, pr, th->accent_soft, th->accent, 6);
-                else if (hov) gfx_fill_rounded(g, pr, th->bg_hover, color_rgba(0,0,0,0), 6);
-                gfx_text_rect(g, pr, TABS[ti].lbl, active ? th->accent : th->text_muted, 1, 1);
+                if (hov && !active) gfx_fill_rounded(g, pr, th->bg_hover, color_rgba(0,0,0,0), 6);
+                gfx_text_rect(g, pr, TABS[ti].lbl, active ? th->text_primary : (hov ? th->text_secondary : th->text_muted), 1, 1);
+                if (active)
+                    gfx_fill_rect(g, rect_make(pr.x + 8, MENUH - 3, pr.w - 16, 2), th->text_primary);
                 if (app->ui.input.pressed && hov) {
                     app->page = TABS[ti].pg;
                     app->menu_open = -1;
@@ -1127,7 +1136,7 @@ static void draw_shell(App *app) {
                 snprintf(badge, sizeof badge, "MCP :%d", mcp_http_port(app->mcp_srv));
             else
                 snprintf(badge, sizeof badge, "Swarm");
-            bw = (float)gfx_text_width(badge, 1) + 18;
+            bw = (float)gfx_text_width(badge, 1) + (sw_working || app->mcp_srv ? 28 : 18);
             br = rect_make(rx - bw, 5, bw, MENUH - 10);
             bhov = menu_hit(app, br);
             if (bhov) {
@@ -1145,15 +1154,16 @@ static void draw_shell(App *app) {
                 ui_tooltip(ui, tip);
             }
             {
-                Color bfill = sw_working ? th->accent_soft
-                            : (app->sc.collab.nfindings > 0 || app->mcp_srv) ? color_with_alpha(th->ok, 30)
-                            : (bhov ? th->bg_hover : th->bg_raised);
-                Color bbrd  = sw_working ? th->accent
-                            : (app->sc.collab.nfindings > 0 || app->mcp_srv) ? th->ok : th->border;
-                Color btxt  = sw_working ? th->accent
-                            : (app->sc.collab.nfindings > 0 || app->mcp_srv) ? th->ok : th->text_secondary;
-                gfx_fill_rounded(g, br, bfill, bbrd, 6);
-                gfx_text_rect(g, br, badge, btxt, 1, 1);
+                bool show_dot = sw_working || app->mcp_srv != NULL;
+                Color dot = sw_working ? th->accent : th->ok;
+                Color bfill = bhov ? th->bg_hover
+                            : (app->sc.show_swarm_rail && app->page == PAGE_WORKSPACE ? th->bg_active : color_rgba(0,0,0,0));
+                Color btxt  = (sw_working || bhov) ? th->text_primary : th->text_secondary;
+                if (bfill.a) gfx_fill_rounded(g, br, bfill, color_rgba(0,0,0,0), 6);
+                if (show_dot)
+                    gfx_fill_rounded(g, rect_make(br.x + 8, br.y + (br.h - 6) * 0.5f, 6, 6), dot, color_rgba(0,0,0,0), 3);
+                gfx_text_rect(g, rect_make(br.x + (show_dot ? 18 : 8), br.y, br.w - (show_dot ? 26 : 16), br.h),
+                              badge, btxt, 1, 1);
             }
             if (app->ui.input.pressed && bhov) {
                 if (app->page == PAGE_WORKSPACE && app->win_w >= 1060)
@@ -1162,12 +1172,12 @@ static void draw_shell(App *app) {
                     app->page = PAGE_AGENTS;
                 app->menu_open = -1;
             }
-            rx = br.x - 6;
-            kw = (float)gfx_text_width("Cmd+K", 1) + 16;
+            rx = br.x - 4;
+            kw = (float)gfx_text_width("Cmd+K", 1) + 14;
             kr = rect_make(rx - kw, 5, kw, MENUH - 10);
             khov = menu_hit(app, kr);
             if (khov) { app->ui.hot = 1; ui_set_cursor(ui, UI_CUR_HAND); ui_tooltip(ui, "Open Command Palette (Ctrl+K / Cmd+K)"); }
-            gfx_fill_rounded(g, kr, khov ? th->bg_hover : th->bg_raised, th->border, 6);
+            if (khov) gfx_fill_rounded(g, kr, th->bg_hover, color_rgba(0,0,0,0), 6);
             gfx_text_rect(g, kr, "Cmd+K", khov ? th->text_primary : th->text_muted, 1, 1);
             if (app->ui.input.pressed && khov) {
                 app->pal_open = true;
