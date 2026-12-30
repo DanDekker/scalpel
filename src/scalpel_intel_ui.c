@@ -328,22 +328,22 @@ static void draw_intel_triage_view(App *app, Rect body) {
         gfx_fill_rounded(g, rect_make(x, y, w, 6), th->track, color_rgba(0,0,0,0), 3);
         gfx_fill_rounded(g, rect_make(x, y, w * (float)tr.overall_risk / 100.0f, 6), vc, color_rgba(0,0,0,0), 3);
         y += 14;
-        snprintf(line, sizeof line, "NX:%s PIE:%s Canary:%s RELRO:%s Fortify:%s CET:%s Signed:%s",
-                 tr.has_nx ? "ON" : "OFF", tr.has_pie ? "Y" : "N",
-                 tr.has_canary ? "Y" : "N",
-                 tr.has_full_relro ? "FULL" : (tr.has_relro ? "PART" : "N"),
-                 tr.has_fortify ? "Y" : "N", tr.has_cet ? "Y" : "N",
-                 tr.is_signed ? "Y" : "N");
-        itext(g, rect_make(x, y, w, 16), line, th->text_primary, 0, 1);
+        snprintf(line, sizeof line, "NX %s  PIE %s  Canary %s  RELRO %s  Fortify %s  CET %s  Signed %s",
+                 tr.has_nx ? "on" : "off", tr.has_pie ? "y" : "n",
+                 tr.has_canary ? "y" : "n",
+                 tr.has_full_relro ? "full" : (tr.has_relro ? "part" : "n"),
+                 tr.has_fortify ? "y" : "n", tr.has_cet ? "y" : "n",
+                 tr.is_signed ? "y" : "n");
+        itext(g, rect_make(x, y, w, 16), line, th->text_secondary, 0, 1);
         y += 18;
-        snprintf(line, sizeof line, "Entropy: avg %.2f / max %.2f   Packed: %s   RWX secs: %d",
-                 tr.avg_entropy, tr.max_entropy, tr.likely_packed ? "LIKELY" : "no", tr.rwx_sections);
-        itext(g, rect_make(x, y, w, 16), line, tr.likely_packed ? th->danger : th->text_secondary, 0, 1);
+        snprintf(line, sizeof line, "Entropy %.2f / %.2f   Packed %s   RWX %d",
+                 tr.avg_entropy, tr.max_entropy, tr.likely_packed ? "likely" : "no", tr.rwx_sections);
+        itext(g, rect_make(x, y, w, 16), line, tr.likely_packed ? th->danger : th->text_muted, 0, 1);
         y += 18;
-        snprintf(line, sizeof line, "Deobf: %d strs | %d flat | %d hashes | %d anti-dbg | %d junk",
+        snprintf(line, sizeof line, "Deobf  %d str, %d flat, %d hash, %d anti-dbg, %d junk",
                  tr.deobf_strings, tr.deobf_flattened, tr.deobf_hashes_resolved,
                  tr.deobf_antidebug, tr.deobf_junk);
-        itext(g, rect_make(x, y, w, 16), line, th->text_secondary, 0, 1);
+        itext(g, rect_make(x, y, w, 16), line, th->text_muted, 0, 1);
         y += 18;
         snprintf(line, sizeof line, "SHA-256: %.44s...", sc->collab.chron.binary_sha256);
         itext(g, rect_make(x, y, w, 16), line, th->text_muted, 0, 1);
@@ -384,17 +384,18 @@ static void draw_intel_triage_view(App *app, Rect body) {
             Rect rr = rect_make(x, y, w, IROW_H - 1);
             bool hov = imouse(ui, rr);
             char caps[96];
-            Color rc = tt->risk_score >= 65 ? th->danger : tt->risk_score >= 35 ? th->warn : th->text_secondary;
+            Color rc = tt->risk_score >= 65 ? th->danger : tt->risk_score >= 35 ? th->warn : th->text_disabled;
             intel_format_caps(tt->caps, caps, sizeof caps);
             if (hov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, "Click to decompile this priority function");
                 gfx_fill_rounded(g, rr, th->bg_hover, color_rgba(0,0,0,0), 4);
             }
-            snprintf(line, sizeof line, "[%3d] %-20s  0x%llx  cx:%d  in:%d out:%d  [%s]",
+            gfx_fill_rounded(g, rect_make(rr.x + 4, rr.y + 6, 5, 5), rc, color_rgba(0,0,0,0), 3);
+            snprintf(line, sizeof line, "%3d  %-20s  0x%llx  cx %d  %s",
                      tt->risk_score, tt->name, (unsigned long long)tt->addr,
-                     tt->complexity, tt->ncallers, tt->ncallees, caps);
-            itext(g, rect_make(rr.x + 4, rr.y, rr.w - 8, rr.h), line, hov ? th->accent : rc, 0, 1);
+                     tt->complexity, caps);
+            itext(g, rect_make(rr.x + 14, rr.y, rr.w - 18, rr.h), line, hov ? th->text_primary : th->text_secondary, 0, 1);
             if (hov && ui->input.pressed) {
                 scalpel_goto_va(sc, tt->addr);
                 sc->intel_subtab = 0;
@@ -453,9 +454,9 @@ void scalpel_draw_intel(App *app, Rect area) {
     /* Top action bar */
     ui_set_area(ui, rect_make(area.x + 14, area.y + 36, area.w - 28, 30));
     ui_push_id(ui, "intel-bar");
-    if ((sc->intel_subtab == 0 ? ui_button_primary : ui_button)(ui, "Pseudocode & Profile")) sc->intel_subtab = 0;
+    if ((sc->intel_subtab == 0 ? ui_button_primary : ui_button_ghost)(ui, "Pseudocode & Profile")) sc->intel_subtab = 0;
     if (ui->hot == ui_get_id(ui, "Pseudocode & Profile")) ui_tooltip(ui, "Structured C pseudocode, callers, callees, and strings");
-    if ((sc->intel_subtab == 1 ? ui_button_primary : ui_button)(ui, "Triage & Call Graph")) sc->intel_subtab = 1;
+    if ((sc->intel_subtab == 1 ? ui_button_primary : ui_button_ghost)(ui, "Triage & Call Graph")) sc->intel_subtab = 1;
     if (ui->hot == ui_get_id(ui, "Triage & Call Graph")) ui_tooltip(ui, "Binary security posture, risk scoring, and N-hop call graph");
     if (ui_button_ghost(ui, "Prev func") && sc->nfuncs > 0) {
         int nf = fi_idx > 0 ? fi_idx - 1 : sc->nfuncs - 1;
