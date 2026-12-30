@@ -497,7 +497,7 @@ void scalpel_init(ScalpelState *sc, const char *initial_path) {
     sc->follow_lock = true;
     sc->show_entropy = true;
     sc->show_console = false;
-    sc->show_swarm_rail = true;
+    sc->show_swarm_rail = false;
     sc->console_stick = true;
     sc->hist_pos = -1;
     sc->graph_zoom = -1.0f; /* fit on first graph draw */

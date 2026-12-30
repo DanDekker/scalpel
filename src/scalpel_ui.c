@@ -81,22 +81,10 @@ static int draw_vscroll(Ui *ui, ScalpelState *sc, int pane_id, Rect track,
     return first;
 }
 
-/* Dot-grid texture for canvas gutters and empty pane space. */
-static void draw_dot_grid(Gfx *g, Rect r, int spacing, Color c) {
-    int x, y;
-    if (spacing < 8 || r.w < 4 || r.h < 4) return;
-    for (y = (int)r.y + spacing / 2; y < (int)(r.y + r.h); y += spacing)
-        for (x = (int)r.x + spacing / 2; x < (int)(r.x + r.w); x += spacing)
-            gfx_fill_rect(g, rect_make((float)x, (float)y, 1, 1), c);
-}
-
-/* Pane surface: panel fill, hairline border (stronger when focused),
-   and a faint top specular so panes catch the canvas light. */
+/* Pane surface: panel fill and crisp 1px hairline border. */
 static void pane_frame(Ui *ui, Rect area, bool focused) {
     Gfx *g = ui->gfx; Theme *th = ui->th;
     gfx_fill_rounded(g, area, th->bg_panel, focused ? th->border_strong : th->border, th->radius_sm);
-    gfx_fill_rect(g, rect_make(area.x + th->radius_sm, area.y + 1, area.w - 2 * th->radius_sm, 1),
-                  color_with_alpha(th->text_primary, focused ? 46 : 22));
 }
 
 static void pane_header(Ui *ui, Rect area, const char *title, const char *right, bool focused) {
@@ -292,9 +280,9 @@ static void draw_sidebar(App *app, Rect area) {
         Rect tr = rect_make(area.x + 2 + (float)(i % 3) * tab_w,
                             area.y + 6 + (float)(i / 3) * 26, tab_w - 4, 22);
         bool sel = (sc->side_tab == i);
-        if (sel) gfx_fill_rounded(g, tr, th->accent_soft, color_rgba(0,0,0,0), 6);
-        else if (mouse_in(ui, tr)) gfx_fill_rounded(g, tr, th->bg_hover, color_rgba(0,0,0,0), 6);
-        draw_clip_rect(g, tr, SIDE_NAMES[i], sel ? th->accent : th->text_secondary, 1, 1);
+        if (sel) gfx_fill_rounded(g, tr, th->bg_active, color_rgba(0,0,0,0), 5);
+        else if (mouse_in(ui, tr)) gfx_fill_rounded(g, tr, th->bg_hover, color_rgba(0,0,0,0), 5);
+        draw_clip_rect(g, tr, SIDE_NAMES[i], sel ? th->text_primary : th->text_muted, 1, 1);
         if (ui->input.pressed && mouse_in(ui, tr)) {
             sc->side_tab = i;
             sc->side_scroll = 0; sc->side_sel = 0;
@@ -375,7 +363,7 @@ static void draw_sidebar(App *app, Rect area) {
                 draw_clip_rect(g, rect_make(rr.x + 6, rr.y, (float)nam_w, rr.h), s->name[0] ? s->name : "(unnamed)",
                                cur ? th->text_primary : th->text_secondary, 1, 0);
                 draw_clip_rect(g, rect_make(rr.x + rr.w - (float)(va_w + fl_w + 10), rr.y, (float)fl_w, rr.h), fl,
-                               (s->flags & BIN_SEC_EXEC) ? th->accent : th->text_muted, 1, 2);
+                               (s->flags & BIN_SEC_EXEC) ? th->text_secondary : th->text_muted, 1, 2);
                 draw_clip_rect(g, rect_make(rr.x + rr.w - (float)va_w - 6, rr.y, (float)va_w, rr.h), va,
                                (s->flags & BIN_SEC_EXEC) ? th->text_secondary : th->text_muted, 1, 2);
             } else if (sc->side_tab == SIDE_FUNCTIONS) {
@@ -423,9 +411,9 @@ static void draw_sidebar(App *app, Rect area) {
                                : xtmp[i].kind == XREF_JMP ? "jmp"
                                : xtmp[i].kind == XREF_JCC ? "jcc" : "data";
                 scalpel_display_name(sc, tva, tname, sizeof tname);
-                snprintf(rowbuf, sizeof rowbuf, "%s [%s] %s", is_in ? "<-" : "->", kt, tname);
+                snprintf(rowbuf, sizeof rowbuf, "%s %s  %s", is_in ? "<-" : "->", kt, tname);
                 draw_clip_rect(g, rect_make(rr.x + 6, rr.y, rr.w - 12, rr.h), rowbuf,
-                               is_in ? th->ok : th->accent, 1, 0);
+                               th->text_secondary, 1, 0);
             } else if (sc->side_tab == SIDE_SYMBOLS) {
                 const BinSymbol *sym = &sc->bin.syms[i];
                 char va[24];
@@ -465,11 +453,10 @@ static void draw_sidebar(App *app, Rect area) {
 static bool micro_pill(Ui *ui, Rect r, const char *label, const char *tip, bool active, bool enabled) {
     Gfx *g = ui->gfx; Theme *th = ui->th;
     bool hov = enabled && mouse_in(ui, r);
-    Color fill = active ? th->accent_soft : (hov ? th->bg_hover : th->bg_raised);
-    Color brd = active ? th->accent : (hov ? th->border_strong : th->border);
-    Color tc = !enabled ? th->text_disabled : (active ? th->accent : (hov ? th->text_primary : th->text_secondary));
+    Color fill = active ? th->bg_active : (hov ? th->bg_hover : color_rgba(0, 0, 0, 0));
+    Color tc = !enabled ? th->text_disabled : (active || hov ? th->text_primary : th->text_muted);
     if (hov) { ui->hot = 1; if (tip && tip[0]) ui_tooltip(ui, tip); }
-    gfx_fill_rounded(g, r, fill, brd, 4);
+    if (fill.a) gfx_fill_rounded(g, r, fill, color_rgba(0, 0, 0, 0), 4);
     draw_clip_rect(g, r, label, tc, 1, 1);
     return hov && ui->input.pressed;
 }
@@ -668,13 +655,11 @@ static void draw_disasm(App *app, Rect area) {
             const char *pr = collab_get_proto(&sc->collab, fn->addr);
             bool renamed = (collab_get_rename(&sc->collab, fn->addr) != NULL);
             char lab[220];
-            if (row > 0) gfx_fill_rect(g, rect_make(lr.x + 2, lr.y, lr.w - 4, 1), color_with_alpha(th->border_strong, 110));
-            gfx_fill_rounded(g, rect_make(lr.x + 16, lr.y + 2, 34, ROW_H - 5), th->accent_soft, color_rgba(0,0,0,0), 3);
-            draw_clip_rect(g, rect_make(lr.x + 16, lr.y + 1, 34, ROW_H - 3), "FUNC", th->accent, 1, 1);
+            if (row > 0) gfx_fill_rect(g, rect_make(lr.x + 2, lr.y, lr.w - 4, 1), th->border);
             if (pr && pr[0]) snprintf(lab, sizeof lab, "%s   (x%d)", pr, xc);
-            else if (xc > 0) snprintf(lab, sizeof lab, "%s:   ; xrefs: %d", fn->name, xc);
+            else if (xc > 0) snprintf(lab, sizeof lab, "%s:   x%d", fn->name, xc);
             else snprintf(lab, sizeof lab, "%s:", fn->name);
-            draw_clip_rect(g, rect_make(lr.x + 56, lr.y + 1, lr.w - 62, lr.h - 1), lab,
+            draw_clip_rect(g, rect_make(lr.x + 16, lr.y + 1, lr.w - 22, lr.h - 1), lab,
                            renamed ? th->ok : th->text_primary, 1, 0);
             row++;
             if (row >= visible) break;
@@ -685,15 +670,15 @@ static void draw_disasm(App *app, Rect area) {
         is_cursor = (sc->cursor >= insn_off && sc->cursor < insn_off + (size_t)step);
         in_sel = insn_off + (size_t)step > sc->sel_start && insn_off < sc->sel_end && sc->sel_end > sc->sel_start;
         if (is_cursor) {
-            gfx_fill_rect(g, rr, color_with_alpha(th->accent, 76)); /* cursor wash */
-            gfx_fill_rect(g, rect_make(rr.x, rr.y, 3, rr.h), th->accent); /* accent bar */
+            gfx_fill_rect(g, rr, color_with_alpha(th->accent, 44)); /* cursor wash */
+            gfx_fill_rect(g, rect_make(rr.x, rr.y, 2, rr.h), th->accent); /* accent bar */
         }
         else if (in_sel) gfx_fill_rect(g, rr, th->selection);
         else if (mouse_in(ui, rr)) gfx_fill_rect(g, rr, th->bg_hover);
         {
             bool dimmed = sc->dim_junk && scalpel_is_junk(sc, insn_off);
             Color tc_mnem = dimmed && !is_cursor ? th->warn
-                          : (ins.is_call || ins.is_branch) ? th->accent
+                          : ins.is_call ? th->accent
                           : (ins.valid ? th->text_primary : th->text_muted);
             Color tc_op = dimmed && !is_cursor ? th->warn
                         : (is_cursor ? th->text_primary : th->text_secondary);
@@ -714,7 +699,7 @@ static void draw_disasm(App *app, Rect area) {
             draw_clip_rect(g, rect_make(rr.x + gutter_w, rr.y, bytes_w, rr.h), bytebuf, tc_mut, 1, 0);
             if (ins.is_branch)
                 draw_clip_rect(g, rect_make(rr.x + gutter_w + bytes_w + 1, rr.y, 15, rr.h),
-                               ins.is_call ? ">>" : "->", th->accent, 1, 1);
+                               ins.is_call ? ">>" : "->", ins.is_call ? th->accent : th->text_muted, 1, 1);
             /* Split mnemonic vs operands vs semantic inline annotations */
             draw_clip_rect(g, rect_make(code_x, rr.y, (float)mnem_w - 2, rr.h), ins.mnemonic, tc_mnem, 1, 0);
             if (op_avail > 16) {
@@ -732,8 +717,8 @@ static void draw_disasm(App *app, Rect area) {
                     char tn[96];
                     scalpel_display_name(sc, ins.target, tn, sizeof tn);
                     if (tn[0] && strncmp(tn, "sub_", 4) != 0) {
-                        snprintf(ann, sizeof ann, "; -> %s", tn);
-                        ann_col = th->accent;
+                        snprintf(ann, sizeof ann, "; %s", tn);
+                        ann_col = th->text_secondary;
                     }
                 } else if (ins.has_ref) {
                     IntelCtx ic;
@@ -750,7 +735,7 @@ static void draw_disasm(App *app, Rect area) {
                     if (ann_col.r == th->text_muted.r) ann_col = th->text_secondary;
                 }
                 if (agent_here) {
-                    snprintf(ann + strlen(ann), sizeof ann - strlen(ann), "%s[AGENT]", ann[0] ? "  " : "");
+                    snprintf(ann + strlen(ann), sizeof ann - strlen(ann), "%s*", ann[0] ? " " : "");
                     ann_col = th->accent;
                 }
                 if (ann[0] && op_avail > ops_w + 40.0f) {
@@ -794,9 +779,6 @@ static void draw_disasm(App *app, Rect area) {
             va = insn_va + (uint64_t)step;
         }
     }
-    if (row < visible) /* dotted canvas in the unused tail of the pane */
-        draw_dot_grid(g, rect_make(body.x, body.y + row * ROW_H, body.w - 6,
-                                   body.h - row * ROW_H), 22, color_with_alpha(th->border_strong, 70));
     if (sc->idx && sc->nidx > 0) {
         int i0 = analysis_insn_find(sc->idx, sc->nidx, sc->dis_top_off);
         int ni = draw_vscroll(ui, sc, 2, rect_make(body.x + body.w - 6, body.y, 6, body.h),
@@ -846,9 +828,9 @@ static void draw_hex(App *app, Rect area) {
     pane_frame(ui, area, sc->focus == FOCUS_HEX);
     {
         const char *mode = sc->patch_mode
-            ? (sc->nibble_high ? "PATCH [HI nibble] - type hex" : "PATCH [LO nibble] - type hex")
-            : "read-only (P to patch | right-click for actions)";
-        snprintf(hdr, sizeof hdr, "%s%s", mode, sc->follow_lock ? "  |  sync ON" : "");
+            ? (sc->nibble_high ? "PATCH [HI]" : "PATCH [LO]")
+            : "read-only";
+        snprintf(hdr, sizeof hdr, "%s%s", mode, sc->follow_lock ? "  sync" : "");
     }
     pane_header(ui, area, "Hex Editor", hdr, sc->focus == FOCUS_HEX);
 
@@ -1040,9 +1022,6 @@ static void draw_hex(App *app, Rect area) {
             }
         }
     }
-    if (r < visible) /* dotted canvas below the last row */
-        draw_dot_grid(g, rect_make(body.x, body.y + r * ROW_H, body.w - 6,
-                                   body.h - r * ROW_H), 22, color_with_alpha(th->border_strong, 70));
     sc->hex_top_row = draw_vscroll(ui, sc, 1, rect_make(body.x + body.w - 6, body.y, 6, body.h),
                                    sc->hex_top_row, visible, total_rows);
 }
@@ -1247,30 +1226,32 @@ static void draw_swarm_strip(App *app, Rect area) {
     bool active = (sw->phase != SWARM_IDLE && sw->phase != SWARM_DONE);
     float prog = scalpel_swarm_progress(sw);
     char line[220];
-    Color dot = active ? (sw->paused ? th->warn : th->accent) : th->ok;
+    Color dot = active ? (sw->paused ? th->warn : th->accent) : th->text_muted;
 
-    gfx_fill_rounded(g, area, th->bg_panel, th->border, th->radius_sm);
-    gfx_fill_rounded(g, rect_make(area.x + 8, area.y + (area.h - 8) * 0.5f, 8, 8), dot, color_rgba(0,0,0,0), 4);
+    gfx_fill_rect(g, area, th->bg_panel);
+    gfx_fill_rect(g, rect_make(area.x, area.y + area.h - 1, area.w, 1), th->border);
+    gfx_fill_rounded(g, rect_make(area.x + 8, area.y + (area.h - 6) * 0.5f, 6, 6), dot, color_rgba(0,0,0,0), 3);
     if (active)
-        snprintf(line, sizeof line, "Swarm %d%%  -  %s", (int)(prog * 100.0f), sw->activity);
+        snprintf(line, sizeof line, "Swarm %d%%  %s", (int)(prog * 100.0f), sw->activity);
+    else if (sw->summary[0])
+        snprintf(line, sizeof line, "%s", sw->summary);
     else
-        snprintf(line, sizeof line, "Swarm: %s",
-                 sw->summary[0] ? sw->summary : "ready (drop any binary to analyze)");
-    draw_clip_rect(g, rect_make(area.x + 22, area.y, area.w - 178, area.h), line,
-                   active ? th->accent : th->text_secondary, 1, 0);
+        snprintf(line, sizeof line, "Ready");
+    draw_clip_rect(g, rect_make(area.x + 20, area.y, area.w - 170, area.h), line,
+                   active ? th->text_primary : th->text_muted, 1, 0);
     if (active && area.w > 340) {
-        Rect pb = rect_make(area.x + area.w - 150, area.y + (area.h - 4) * 0.5f, 54, 4);
+        Rect pb = rect_make(area.x + area.w - 144, area.y + (area.h - 3) * 0.5f, 48, 3);
         gfx_fill_rounded(g, pb, th->track, color_rgba(0,0,0,0), 2);
         gfx_fill_rounded(g, rect_make(pb.x, pb.y, pb.w * prog, pb.h), dot, color_rgba(0,0,0,0), 2);
     }
-    if (micro_pill(ui, rect_make(area.x + area.w - 88, area.y + 4, 42, area.h - 8),
+    if (micro_pill(ui, rect_make(area.x + area.w - 86, area.y + 4, 40, area.h - 8),
                    active ? (sw->paused ? "Go" : "||") : "Scan",
                    active ? "Pause/Resume autonomous swarm" : "Re-run autonomous swarm", false, true)) {
         if (active) sc->swarm.paused = !sc->swarm.paused;
         else scalpel_swarm_restart(sc);
     }
     if (micro_pill(ui, rect_make(area.x + area.w - 42, area.y + 4, 38, area.h - 8),
-                   "Open", "Open Discoveries & Swarm panel", false, true)) {
+                   "Open", "Open Discoveries panel", false, true)) {
         if (app->win_w >= 1060) sc->show_swarm_rail = true;
         else app->page = PAGE_AGENTS;
     }
@@ -1289,11 +1270,11 @@ static void draw_swarm_dock(App *app, Rect area) {
     pane_frame(ui, area, false);
 
     /* Header */
-    snprintf(buf, sizeof buf, "DISCOVERIES (%d)", h->nfindings);
+    snprintf(buf, sizeof buf, "Discoveries (%d)", h->nfindings);
     draw_clip_rect(g, rect_make(x, y, w - 76, 18), buf, th->text_primary, 1, 0);
     if (micro_pill(ui, rect_make(area.x + area.w - 72, y, 42, 18),
                    active ? (sw->paused ? "Go" : "Pause") : "Scan",
-                   active ? "Pause or resume autonomous agents" : "Re-run all 6 autonomous agents",
+                   active ? "Pause or resume autonomous agents" : "Re-run autonomous swarm",
                    active && !sw->paused, true)) {
         if (active) sc->swarm.paused = !sc->swarm.paused;
         else scalpel_swarm_restart(sc);
@@ -1304,67 +1285,38 @@ static void draw_swarm_dock(App *app, Rect area) {
     }
     y += 22;
 
-    /* Live Progress Bar + Activity */
-    {
-        Color bc = active ? (sw->paused ? th->warn : th->accent) : th->ok;
-        gfx_fill_rounded(g, rect_make(x, y, w, 4), th->track, color_rgba(0,0,0,0), 2);
+    /* Quiet status line; progress bar shown only while actively scanning */
+    if (active) {
+        Color bc = sw->paused ? th->warn : th->accent;
+        gfx_fill_rounded(g, rect_make(x, y, w, 3), th->track, color_rgba(0,0,0,0), 2);
         if (prog > 0.01f)
-            gfx_fill_rounded(g, rect_make(x, y, w * prog, 4), bc, color_rgba(0,0,0,0), 2);
-        y += 8;
+            gfx_fill_rounded(g, rect_make(x, y, w * prog, 3), bc, color_rgba(0,0,0,0), 2);
+        y += 7;
         draw_clip_rect(g, rect_make(x, y, w, 15),
-                       sw->activity[0] ? sw->activity : "Autonomous agents standing by",
-                       active ? th->accent : th->text_secondary, 1, 0);
-        y += 16;
-        if (sw->runtime_fp[0]) {
-            snprintf(buf, sizeof buf, "Runtime: %s  |  Keys:%d  Crypto:%d  Locks:%d  Dyn:%d",
-                     sw->runtime_fp, sw->keys_done, sw->crypto_done, sw->locks_done, sw->dynamic_done);
-            draw_clip_rect(g, rect_make(x, y, w, 14), buf, th->text_muted, 1, 0);
-            y += 17;
-        }
+                       sw->activity[0] ? sw->activity : "Scanning...",
+                       th->text_secondary, 1, 0);
+        y += 18;
+    } else if (sw->runtime_fp[0] || sw->summary[0]) {
+        draw_clip_rect(g, rect_make(x, y, w, 15),
+                       sw->summary[0] ? sw->summary : sw->runtime_fp,
+                       th->text_muted, 1, 0);
+        y += 18;
     }
 
-    /* 6-Agent Live Pulse Chips */
-    {
-        static const struct { const char *id; const char *lbl; } AG[6] = {
-            { "scout", "Scout" }, { "hunter", "Hunt" }, { "deobf", "Deobf" },
-            { "reverser", "Rev" }, { "dyn", "Dyn" }, { "auditor", "Audit" }
-        };
-        float cw = (w - 15.0f) / 6.0f;
-        int ai;
-        for (ai = 0; ai < 6; ai++) {
-            const CollabAgent *a = collab_agent_find(h, AG[ai].id);
-            Rect cr = rect_make(x + (float)ai * (cw + 3.0f), y, cw, 18.0f);
-            bool hov = mouse_in(ui, cr);
-            Color dc = !a ? th->text_disabled
-                     : a->status == AGENT_WORKING ? th->accent
-                     : a->status == AGENT_ACTIVE ? th->ok : th->text_muted;
-            if (hov) {
-                char atip[160];
-                ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
-                if (a) snprintf(atip, sizeof atip, "%s (%s): %s @ 0x%llx (click to jump)",
-                                a->name, a->role, collab_agent_status_name(a->status),
-                                (unsigned long long)a->focus_va);
-                else snprintf(atip, sizeof atip, "%s: waiting in queue", AG[ai].lbl);
-                ui_tooltip(ui, atip);
-            }
-            gfx_fill_rounded(g, cr, hov ? th->bg_hover : th->bg_raised,
-                             (a && a->status == AGENT_WORKING) ? th->accent : th->border, 4);
-            gfx_fill_rect(g, rect_make(cr.x + 3, cr.y + 6, 4, 6), dc);
-            draw_clip_rect(g, rect_make(cr.x + 8, cr.y, cr.w - 9, cr.h), AG[ai].lbl,
-                           (a && a->status == AGENT_WORKING) ? th->accent : th->text_secondary, 1, 0);
-            if (hov && ui->input.pressed && a && a->focus_va) scalpel_goto_va(sc, a->focus_va);
-        }
-        y += 23;
-    }
-
-    /* Filter Pills: All | Hi/Crit | Key/Crypto | Lock/Dyn */
+    /* Filter Tabs: All | Hi/Crit | Keys | Lock/Dyn */
     {
         static const char *const FL[4] = { "All", "Hi/Crit", "Keys", "Lock/Dyn" };
         float fx = x;
         int fi;
         for (fi = 0; fi < 4; fi++) {
             float fw = (float)gfx_text_width(FL[fi], 1) + 12.0f;
-            if (micro_pill(ui, rect_make(fx, y, fw, 17.0f), FL[fi], NULL, sc->swarm_filter == fi, true)) {
+            Rect fr = rect_make(fx, y, fw, 18.0f);
+            bool sel = (sc->swarm_filter == fi);
+            bool hov = mouse_in(ui, fr);
+            if (hov) { ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND); }
+            draw_clip_rect(g, fr, FL[fi], sel ? th->text_primary : (hov ? th->text_secondary : th->text_muted), 1, 1);
+            if (sel) gfx_fill_rect(g, rect_make(fr.x + 4, fr.y + fr.h - 2, fr.w - 8, 1), th->text_primary);
+            if (hov && ui->input.pressed) {
                 sc->swarm_filter = fi;
                 sc->swarm_scroll = 0;
             }
@@ -1373,13 +1325,13 @@ static void draw_swarm_dock(App *app, Rect area) {
         y += 22;
     }
     gfx_fill_rect(g, rect_make(x, y, w, 1), th->border);
-    y += 5;
+    y += 4;
 
-    /* Ranked Discoveries List (sorted by severity desc, clickable to jump to VA!) */
+    /* Ranked Discoveries List: flat borderless rows with tiny semantic dot */
     {
         Rect list_r = rect_make(x, y, w, area.y + area.h - y - 30.0f);
         int order[128], nmatch = 0, sev, fi, visible, row;
-        const float CARD_H = 42.0f;
+        const float CARD_H = 38.0f;
         for (sev = 4; sev >= 0 && nmatch < 128; sev--) {
             for (fi = 0; fi < h->nfindings && nmatch < 128; fi++) {
                 if (h->findings[fi].severity == sev &&
@@ -1397,27 +1349,25 @@ static void draw_swarm_dock(App *app, Rect area) {
 
         for (row = 0; row < visible && sc->swarm_scroll + row < nmatch; row++) {
             const CollabFinding *f = &h->findings[order[sc->swarm_scroll + row]];
-            Rect cr = rect_make(list_r.x, list_r.y + (float)row * CARD_H, list_r.w, CARD_H - 4.0f);
+            Rect cr = rect_make(list_r.x, list_r.y + (float)row * CARD_H, list_r.w, CARD_H);
             bool hov = mouse_in(ui, cr);
-            Color sc_col = f->severity >= 3 ? th->danger
-                         : !strcmp(f->category, "crypto") ? th->accent
-                         : !strcmp(f->category, "lock") ? th->warn
-                         : !strcmp(f->category, "dynamic") ? th->ok
-                         : f->severity == 2 ? th->warn : th->text_secondary;
-            gfx_fill_rounded(g, cr, hov ? th->bg_hover : th->bg_raised,
-                             hov ? th->accent : th->border, 5);
-            /* Left severity stripe */
-            gfx_fill_rect(g, rect_make(cr.x + 1, cr.y + 4, 3, cr.h - 8), sc_col);
+            Color dot_col = f->status == FINDING_REJECTED ? th->text_disabled
+                          : f->severity >= 3 ? th->danger
+                          : f->status == FINDING_VERIFIED ? th->ok
+                          : f->severity == 2 ? th->warn : th->text_muted;
             if (hov) {
                 ui->hot = 1; ui_set_cursor(ui, UI_CUR_HAND);
                 ui_tooltip(ui, f->detail[0] ? f->detail : f->title);
+                gfx_fill_rounded(g, rect_make(cr.x, cr.y + 1, cr.w, cr.h - 2), th->bg_hover, color_rgba(0,0,0,0), 4);
             }
-            snprintf(buf, sizeof buf, "%s%s", f->status == FINDING_VERIFIED ? "[ok] " : "", f->title);
-            draw_clip_rect(g, rect_make(cr.x + 8, cr.y + 2, cr.w - 12, 16), buf,
-                           hov ? th->text_primary : sc_col, 1, 0);
-            snprintf(buf, sizeof buf, "0x%llx  -  %s  -  %s",
-                     (unsigned long long)f->va, f->category, f->author);
-            draw_clip_rect(g, rect_make(cr.x + 8, cr.y + 19, cr.w - 12, 14), buf, th->text_muted, 1, 0);
+            gfx_fill_rounded(g, rect_make(cr.x + 4, cr.y + 10, 5, 5), dot_col, color_rgba(0,0,0,0), 3);
+            draw_clip_rect(g, rect_make(cr.x + 14, cr.y + 3, cr.w - 18, 16), f->title,
+                           f->status == FINDING_REJECTED ? th->text_disabled : th->text_primary, 1, 0);
+            snprintf(buf, sizeof buf, "0x%llx  %s",
+                     (unsigned long long)f->va, f->category);
+            draw_clip_rect(g, rect_make(cr.x + 14, cr.y + 19, cr.w - 18, 14), buf, th->text_muted, 1, 0);
+            if (!hov && row + 1 < visible && sc->swarm_scroll + row + 1 < nmatch)
+                gfx_fill_rect(g, rect_make(cr.x + 14, cr.y + cr.h - 1, cr.w - 18, 1), th->border);
             if (hov && ui->input.pressed) {
                 if (f->va) scalpel_goto_va(sc, f->va);
                 scalpel_set_status(sc, "%s", f->detail[0] ? f->detail : f->title);
@@ -1425,23 +1375,23 @@ static void draw_swarm_dock(App *app, Rect area) {
         }
         if (nmatch == 0) {
             draw_clip_rect(g, rect_make(list_r.x + 4, list_r.y + 6, list_r.w - 8, 16),
-                           active ? "Agents hunting binary..." : "No matching discoveries.",
+                           active ? "Scanning..." : "No matching discoveries.",
                            th->text_muted, 1, 0);
         }
     }
 
-    /* Footer: Open Full Swarm/Chronicle + Live MCP badge */
+    /* Footer */
     {
         float fy = area.y + area.h - 24.0f;
         gfx_fill_rect(g, rect_make(x, fy - 4, w, 1), th->border);
-        if (micro_pill(ui, rect_make(x, fy, 134, 18), "Swarm & Chronicle ->",
+        if (micro_pill(ui, rect_make(x, fy, 110, 18), "Full swarm ->",
                        "Open full Agent Swarm, Feed & Chronicle VCS (5)", false, true))
             app->page = PAGE_AGENTS;
         if (app->mcp_srv) {
             char mb[32];
             snprintf(mb, sizeof mb, "MCP :%d", mcp_http_port(app->mcp_srv));
             if (micro_pill(ui, rect_make(area.x + area.w - 78, fy, 68, 18), mb,
-                           "Click to copy local MCP URL for external AI agents", true, true)) {
+                           "Click to copy local MCP URL for external AI agents", false, true)) {
                 char url[64];
                 snprintf(url, sizeof url, "http://127.0.0.1:%d/mcp", mcp_http_port(app->mcp_srv));
                 if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_SetClipboardText(url);
@@ -1516,7 +1466,6 @@ void scalpel_draw_workspace(App *app, Rect area) {
             ui->input.r_pressed = false; ui->input.r_released = false;
             ui->input.wheel = 0;
         }
-        draw_dot_grid(ui->gfx, area, 22, color_with_alpha(ui->th->border_strong, 55));
         if (!use_dock) draw_swarm_strip(app, strip);
         draw_sidebar(app, side);
         draw_disasm(app, dis);
@@ -1538,8 +1487,8 @@ void scalpel_draw_workspace(App *app, Rect area) {
             bool hov_v = mouse_in(ui, dv), hov_h = mouse_in(ui, dh);
             if (hov_v) { ui->hot = 1; ui_set_cursor(ui, UI_CUR_RESIZE_EW); }
             else if (hov_h) { ui->hot = 1; ui_set_cursor(ui, UI_CUR_RESIZE_NS); }
-            gfx_fill_rect(ui->gfx, rect_make(dv.x + DIV_W / 2 - 1, dv.y, 2, dv.h), hov_v ? ui->th->accent : ui->th->border);
-            gfx_fill_rect(ui->gfx, rect_make(dh.x, dh.y + DIV_W / 2 - 1, dh.w, 2), hov_h ? ui->th->accent : ui->th->border);
+            gfx_fill_rect(ui->gfx, rect_make(dv.x + DIV_W / 2, dv.y, hov_v ? 2 : 1, dv.h), hov_v ? ui->th->accent : ui->th->border);
+            gfx_fill_rect(ui->gfx, rect_make(dh.x, dh.y + DIV_W / 2, dh.w, hov_h ? 2 : 1), hov_h ? ui->th->accent : ui->th->border);
             if (ui->input.pressed && (hov_v || hov_h)) {
                 sc->divider_drag = true;
                 sc->scroll_drag_pane = hov_v ? 5 : 6;
