@@ -338,12 +338,12 @@ void scalpel_draw_graph(App *app, Rect area) {
     /* canvas background: deep floor + pan-stable dot grid */
     gfx_fill_rounded(g, canvas, th->bg_canvas, th->border, th->radius_sm);
     {
-        float ox = fmodf(sc->graph_pan_x * sc->graph_zoom, 22.0f);
-        float oy = fmodf(sc->graph_pan_y * sc->graph_zoom, 22.0f);
+        float ox = fmodf(sc->graph_pan_x * sc->graph_zoom, 28.0f);
+        float oy = fmodf(sc->graph_pan_y * sc->graph_zoom, 28.0f);
         float x, y;
-        Color dc = color_with_alpha(th->border_strong, 80);
-        for (y = canvas.y - oy; y < canvas.y + canvas.h; y += 22.0f)
-            for (x = canvas.x - ox; x < canvas.x + canvas.w; x += 22.0f) {
+        Color dc = color_with_alpha(th->border_strong, 34);
+        for (y = canvas.y - oy; y < canvas.y + canvas.h; y += 28.0f)
+            for (x = canvas.x - ox; x < canvas.x + canvas.w; x += 28.0f) {
                 if (x < canvas.x || y < canvas.y) continue;
                 gfx_fill_rect(g, rect_make(x, y, 1, 1), dc);
             }
@@ -377,10 +377,10 @@ void scalpel_draw_graph(App *app, Rect area) {
             if (kinds[k] == EDGE_CALL) {
                 ec = th->accent;
             } else if (is_jcc && kinds[k] == EDGE_BRANCH) {
-                ec = hot ? th->ok : color_with_alpha(th->ok, 185);
+                ec = hot ? th->ok : color_with_alpha(th->ok, 125);
                 badge = "T";
             } else if (is_jcc && kinds[k] == EDGE_FALL) {
-                ec = hot ? th->danger : color_with_alpha(th->danger, 185);
+                ec = hot ? th->danger : color_with_alpha(th->danger, 125);
                 badge = "F";
             } else {
                 ec = hot ? th->accent
@@ -467,8 +467,8 @@ void scalpel_draw_graph(App *app, Rect area) {
                 ui->hot = 1;
                 ui_set_cursor(ui, UI_CUR_HAND);
             }
-            /* drop shadow, then body */
-            gfx_fill_rounded(g, rect_make(nx + 3, ny + 4, nw, nh), color_rgba(0, 0, 0, 80), color_rgba(0,0,0,0), 6);
+            /* subtle drop shadow, then body */
+            gfx_fill_rounded(g, rect_make(nx + 2, ny + 3, nw, nh), color_rgba(0, 0, 0, 44), color_rgba(0,0,0,0), 6);
             gfx_fill_rounded(g, nr, is_cursor ? th->bg_hover : th->bg_raised,
                              is_cursor ? th->accent : (hover ? th->border_strong : th->border), 6);
             /* header strip */
